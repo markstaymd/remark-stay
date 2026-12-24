@@ -1,14 +1,15 @@
-// M6: intra-pipeline §11 transform-safety. Proves the guardrail the tree adapter
+// Intra-pipeline §11 transform-safety. Proves the guardrail the tree adapter
 // has and the string core can't: a downstream transform that drops or mutates a
 // stay-bearing node is caught. Both directions are asserted , a dropped stay is
 // flagged DROPPED_ID (and fatal under `fail: true`), and a surviving stay still
 // resolves through the §9.1 ladder.
 //
-// The load-bearing discipline (PLAN_REMARK_STAY.md Risks "Positions
-// post-transform"): source-slice hashing is only valid right after parse, so the
-// baseline is snapshotted at parse time and the "after" document is the re-parsed
-// serialization of the mutated tree. The mutated tree is never source-sliced; its
-// stale offsets are only touched through the drift-only serializeHash.
+// The load-bearing discipline: a transform leaves node positions pointing at the
+// text as it was parsed, so source-slice hashing is only valid right after parse.
+// The baseline is therefore snapshotted at parse time and the "after" document is
+// the re-parsed serialization of the mutated tree. The mutated tree is never
+// source-sliced; its stale offsets are only touched through the drift-only
+// serializeHash.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -146,7 +147,7 @@ test("serializeHash flags in-place drift without re-parsing or source-slicing", 
 
 test("serializeHash is the drift-only profile, not the normative source-slice hash", () => {
   // The snapshot anchors carry source-slice hashes (the cross-impl digest);
-  // serializeHash is a separate, remark-normalized profile. M6 must not conflate
+  // serializeHash is a separate, remark-normalized profile. Do not conflate
   // them: a setext heading proves they differ even with identical content.
   const doc = "Title\n=====\n";
   const node = parser.parse(doc).children[0];
@@ -156,13 +157,13 @@ test("serializeHash is the drift-only profile, not the normative source-slice ha
 
 // A `dumber`-style transform (the real CLI: MichelBoucey/dumber): renumber the
 // section headings and inject a table of contents at a `<!-- ToC -->` sentinel.
-// This is the §11 transform-safety stressor flagged in the crates.io ecosystem
-// scan: an in-place heading rewrite plus a block inserted above every stay. The
-// fixture pins that the stay stays bound to the *right* heading across it , a
-// renumber drifts (content changed) but never drops or relocates the id, the ToC
-// insert shifts every index yet relocates nothing (RELOCATED_ID is content-keyed,
-// not position-keyed), and the `<!-- ToC -->` sentinel is NOT mistaken for a stay
-// marker (the HTML-comment carrier markstay rejected for identity, §3/SPEC_DECISIONS).
+// It stresses §11 transform safety twice over: an in-place heading rewrite plus a
+// block inserted above every stay but the title's. The fixture pins that the stay
+// stays bound to the *right* heading across it , a renumber drifts (content
+// changed) but never drops or relocates the id, the ToC insert shifts every later
+// index yet relocates nothing (RELOCATED_ID is content-keyed, not position-keyed),
+// and the `<!-- ToC -->` sentinel is NOT mistaken for a stay marker: both are HTML
+// comments, and only the `stay:` token makes one a marker (§3).
 const DUMBER_BEFORE = `# Guide <!-- stay:guide -->
 
 ## Introduction <!-- stay:intro -->
@@ -177,7 +178,7 @@ Install paragraph, unchanged by the pass. <!-- stay:install-body -->
 // Renumber the `##` section headings in place and splice a ToC (a `<!-- ToC -->`
 // sentinel + a bullet list) directly after the title. Mutates a working tree;
 // returns the frozen baseline plus the re-parsed post-transform document. The
-// synthetic ToC nodes carry no `position`, so per the M6 discipline they are only
+// synthetic ToC nodes carry no `position`, so by the rule above they are only
 // serialized (never source-sliced) and the re-parse hands back valid offsets.
 function dumber() {
   const beforeTree = parser.parse(DUMBER_BEFORE);

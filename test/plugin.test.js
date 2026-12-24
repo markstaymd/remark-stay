@@ -8,6 +8,7 @@ import { unified } from "unified";
 import remarkParse from "remark-parse";
 import remarkMdx from "remark-mdx";
 import { VFile } from "vfile";
+import { bodyHash } from "markstay";
 
 import remarkStay from "../src/plugin.js";
 
@@ -106,6 +107,72 @@ test("mdx: comment-expression markers are detected with remark-mdx + mdx:true", 
 test("mdx off: an MDX marker is invisible (plain text, no node)", async () => {
   const file = await runStay("An MDX block.\n{/* stay:mdx1 */}\n", { mode: "both", mdx: false });
   assert.equal(file.data.stay.stays.length, 0);
+});
+
+test("a document that opens with a byte-order mark keeps its stays, as text or as bytes", async () => {
+  const md = "\uFEFFOne. <!-- stay:a -->\n\nTwo.\n<!-- stay:b -->\n";
+  // A vfile decodes bytes for the parser without the mark; `file.value` still has it.
+  // With two marks, the decoder drops one and the parser the other.
+  for (const [text, bytes] of [[md], [md, true], ["\uFEFF" + md], ["\uFEFF" + md, true]]) {
+    const file = await runStay(bytes ? Buffer.from(text) : text, { baseline: text });
+    assert.deepEqual(file.data.stay.stays.map((s) => s.id), ["a", "b"]);
+    assert.deepEqual(file.data.stay.findings, []);
+    assert.deepEqual(
+      Object.values(file.data.stay.resolutions).map((r) => [r.method, r.target]),
+      [["marker", 0], ["marker", 1]]
+    );
+  }
+});
+
+/** `buffer` as the byte forms a vfile may hold: itself, a plain Uint8Array, a view at an offset. */
+function byteForms(buffer) {
+  const padded = new Uint8Array(buffer.length + 5).fill(0x23);
+  padded.set(buffer, 3);
+  return {
+    Buffer: buffer,
+    Uint8Array: Uint8Array.from(buffer),
+    "Uint8Array view": padded.subarray(3, 3 + buffer.length),
+  };
+}
+
+test("bytes read as the same document as text, whichever byte type holds them", async () => {
+  const report = (file) => ({ stay: file.data.stay, messages: file.messages.map(String) });
+  for (const marks of ["", "\uFEFF", "\uFEFF\uFEFF"]) {
+    // The stored hashes cover the leading marks and the multi-byte text, so losing
+    // either one is drift.
+    const one = `${marks}Caf\u00E9 \u65E5\u672C \u{1F600}.`;
+    const md =
+      `${one} <!-- stay:a hash=sha256:${bodyHash(one)} -->\n\n` +
+      "Two.\n<!-- stay:b hash=sha256:dead -->\n";
+    const text = await runStay(md, { baseline: md });
+    assert.deepEqual(text.data.stay.stays.map((s) => [s.id, s.drift]), [["a", false], ["b", true]]);
+    assert.deepEqual(codes(text), ["HASH_DRIFT"]);
+    for (const [form, value] of Object.entries(byteForms(Buffer.from(md)))) {
+      const file = await runStay(value, { baseline: md });
+      assert.deepEqual(report(file), report(text), `${form}, ${marks.length} mark(s)`);
+    }
+  }
+});
+
+test("invalid UTF-8 reads the same from every byte type", async () => {
+  // A stray 0xFF and a truncated three-byte sequence, ahead of a second stay.
+  const one = Buffer.concat([Buffer.from("Bad "), Buffer.from([0xff, 0xe2, 0x82]), Buffer.from(" text.")]);
+  const hash = bodyHash(one.toString());
+  const bytes = Buffer.concat([one, Buffer.from(` <!-- stay:a hash=sha256:${hash} -->\n\nTwo.\n<!-- stay:b -->\n`)]);
+  const text = await runStay(bytes.toString());
+  assert.deepEqual(text.data.stay.stays.map((s) => s.id), ["a", "b"]);
+  assert.deepEqual(text.data.stay.findings, []);
+  for (const [form, value] of Object.entries(byteForms(bytes))) {
+    assert.deepEqual((await runStay(value)).data.stay, text.data.stay, form);
+  }
+});
+
+test("a file with no value, or no bytes, has no stays", async () => {
+  for (const value of [undefined, "", new Uint8Array()]) {
+    const file = await runStay(value);
+    assert.deepEqual(file.data.stay, { stays: [], findings: [] });
+    assert.deepEqual(file.messages, []);
+  }
 });
 
 test("unknown mode throws (no silent no-op)", async () => {

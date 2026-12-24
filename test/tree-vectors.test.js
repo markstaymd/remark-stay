@@ -12,14 +12,18 @@ import { dirname, join, resolve } from "node:path";
 
 import { unified } from "unified";
 import remarkParse from "remark-parse";
+import remarkGfm from "remark-gfm";
+import remarkMdx from "remark-mdx";
 
-import { bodyHash, lintDocument } from "markstay";
+import { bodyHash, lintDiff, lintDocument, stamp } from "markstay";
 import { extractBlocks, attach } from "../src/attach.js";
+import { anchorsFromTree, diffTrees, lintTree, resolveTree } from "../src/lint.js";
 import { serializeHash } from "../src/serialize.js";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const TREE_DIR = resolve(HERE, "../conformance/tree");
 const proc = unified().use(remarkParse);
+const withGfm = unified().use(remarkParse).use(remarkGfm);
 
 const blockShape = (b) => ({
   content: b.content,
@@ -44,10 +48,13 @@ for (const data of files) {
     for (const v of data.vectors) {
       await t.test(`${v.name} (${v.relation})`, () => {
         const treeBlocks = extractBlocks(proc.parse(v.doc), v.doc).map(blockShape);
+        const gfmBlocks = extractBlocks(withGfm.parse(v.doc), v.doc).map(blockShape);
         const stringBlocks = lintDocument(v.doc).blocks.map(blockShape);
 
         // The tree adapter must produce the pinned §5.2 segmentation.
         assert.deepEqual(treeBlocks, v.treeBlocks, "tree blocks");
+        // GFM tables in the parser do not change which block is selected (§5.6).
+        assert.deepEqual(gfmBlocks, v.treeBlocks, "tree blocks with remark-gfm loaded");
         // The blank-line baseline must produce the pinned (divergent or agreeing)
         // segmentation, so the relationship is characterized, not assumed.
         assert.deepEqual(stringBlocks, v.stringBlocks, "string-core blocks");
@@ -198,4 +205,227 @@ test("frontmatter: a straddling node keeps the half after the closing fence", ()
   assert.equal(blocks.length, 1);
   assert.equal(blocks[0].content, "Body.");
   assert.equal(blocks[0].line, 4);
+});
+
+// --- A leading byte-order mark ------------------------------------------------
+//
+// micromark drops the mark and counts offsets from after it. The string core keeps it
+// as text of the first block, and is the oracle here.
+
+const BOM = "\uFEFF";
+const treeShape = (doc, parsed = doc) => extractBlocks(proc.parse(parsed), doc).map(blockShape);
+const coreShape = (doc) => lintDocument(doc).blocks.map(blockShape);
+
+test("byte-order mark: a stamped first block verifies, and its hash covers the mark", () => {
+  const doc = BOM + "Prose one.\n\nProse two.\n";
+  const stamped = stamp(doc).text;
+  assert.ok(stamped.startsWith(BOM));
+  const { blocks, findings } = lintTree(proc.parse(stamped), stamped);
+  assert.deepEqual(findings, []);
+  assert.equal(blocks.flatMap((b) => b.markers).length, 2);
+  assert.ok(bodyHash(blocks[0].content).startsWith(blocks[0].markers[0].hash));
+  assert.notEqual(bodyHash(blocks[0].content), bodyHash("Prose one."));
+
+  const anchors = anchorsFromTree(proc.parse(stamped), stamped);
+  const verdicts = Object.values(resolveTree(anchors, proc.parse(doc), doc));
+  assert.deepEqual(verdicts.map((v) => [v.method, v.target]), [["hash", 0], ["hash", 1]]);
+});
+
+test("byte-order mark: the blocks match the string core", () => {
+  for (const body of [
+    "One\r\ntwo. <!-- stay:a -->\r\n\r\nThree.\r\n<!-- stay:b -->\r\n",
+    "One\rtwo. <!-- stay:a -->\r\rThree.\r<!-- stay:b -->\r",
+    "# H <!-- stay:h -->\n\n- a\n- b\n<!-- stay:l -->\n",
+    "<div>x</div>\n<!-- stay:d -->\n",
+    "   Indented. <!-- stay:a -->\n",
+    "    code\n\nText.\n",
+    // The mark is not blank, so it joins what is on the next line.
+    "\n# H\n\nText.\n",
+    "<!-- stay:a -->\nText.\n",
+    "<!-- stay:a -->\n<!-- stay:b -->\n  Text.\n",
+    // Alone in its chunk, it is a block, and a marker there is not an orphan.
+    "",
+    "\n\nText.\n",
+    "<!-- stay:a -->\n\nText.\n",
+    "\n\n<!-- stay:a -->\n\nText.\n",
+    // Only one mark is dropped by the parser.
+    BOM + "Text. <!-- stay:a -->\n",
+  ]) {
+    const doc = BOM + body;
+    assert.deepEqual(treeShape(doc), coreShape(doc), JSON.stringify(doc));
+  }
+});
+
+test("byte-order mark: frontmatter behind one is content", () => {
+  const doc = BOM + "---\ntitle: t\n---\n<!-- stay:x -->\n\nBody.\n";
+  const row = (b) => [b.content, b.line, b.ids];
+  // The tree splits the break from the heading, as it does for any setext heading
+  // under a break; the string core reads one block. Neither reads metadata.
+  assert.deepEqual(treeShape(doc).map(row), [
+    [BOM + "---", 1, []],
+    ["title: t\n---", 2, ["x"]],
+    ["Body.", 6, []],
+  ]);
+  assert.deepEqual(coreShape(doc).map(row), [
+    [BOM + "---\ntitle: t\n---", 1, ["x"]],
+    ["Body.", 6, []],
+  ]);
+});
+
+test("byte-order mark: a marker in a fence on line 1 stays content", () => {
+  const doc = BOM + "```\n<!-- stay:q -->\n```\n<!-- stay:f -->\n";
+  assert.deepEqual(treeShape(doc).map((b) => [b.content, b.ids]), [
+    [BOM + "```\n<!-- stay:q -->\n```", ["f"]],
+  ]);
+});
+
+test("byte-order mark: a U+FEFF that is not at the start is ordinary text", () => {
+  for (const doc of [
+    `One.\n\n${BOM}Two. <!-- stay:b -->\n\nThree. <!-- stay:c -->\n`,
+    `\n${BOM}One. <!-- stay:a -->\n`,
+    `On${BOM}e. <!-- stay:a -->\n`,
+  ]) {
+    assert.deepEqual(treeShape(doc), coreShape(doc), JSON.stringify(doc));
+    assert.ok(treeShape(doc).some((b) => b.content.includes(BOM)));
+  }
+});
+
+test("byte-order mark: the tree may come from text without it", () => {
+  const bare = "# H\n<!-- stay:h -->\n\nText. <!-- stay:t -->\n";
+  const marked = BOM + bare;
+  const expected = coreShape(bare);
+  assert.deepEqual(treeShape(bare), expected, "no mark anywhere");
+  assert.deepEqual(treeShape(bare, marked), expected, "parsed with, sliced without");
+  assert.deepEqual(treeShape(marked, bare), treeShape(marked), "parsed without, sliced with");
+  assert.deepEqual(treeShape(marked), coreShape(marked));
+
+  // Two marks: the parser drops one, or a decoder has dropped one before it.
+  const twice = BOM + marked;
+  assert.deepEqual(treeShape(twice), coreShape(twice));
+  assert.deepEqual(treeShape(twice, marked), coreShape(twice));
+});
+
+test("byte-order mark: the diff reads the first block from the mark's line", () => {
+  const snap = (source) => ({ tree: proc.parse(source), source });
+  const row = (f) => [f.level, f.code, f.id];
+  for (const lead of ["", "\n", "Intro.\n\n"]) {
+    const before = `${BOM}${lead}- a <!-- stay:A -->\n`;
+    const after = before.replace("stay:A ", "stay:A subhash=sha256:aa ");
+    const got = diffTrees(snap(before), snap(after)).map(row);
+    assert.deepEqual(got, lintDiff(before, after).map(row), JSON.stringify(before));
+    assert.equal(got[0][1], lead === "Intro.\n\n" ? "ADOPTED_ID" : "DROPPED_ID");
+  }
+});
+
+// --- GFM tables (SPEC.md §5.6): a table node is not a third segmenter ---------
+//
+// CommonMark has no tables, so the oracle for a tree parsed with `remark-gfm` is the
+// tree parsed without it.
+
+test("gfm: a table directly under prose gives the blocks a parse without tables gives", () => {
+  const table = "| h |\n|---|\n| c |";
+  for (const lf of [
+    `Prose.\n${table}\n<!-- stay:t -->\n`,
+    `Prose. <!-- stay:p -->\n${table}\n<!-- stay:t -->\n`,
+    `Prose.\n| h |\n|---|\n| c <!-- stay:t --> |\n\nNext.\n`,
+    `Prose.\n| h |\n|---|\n| c <!-- stay:r subhash=sha256:ab --> |\n<!-- stay:t -->\n`,
+    `<!-- stay:lead -->\nProse.\n${table}\n\n<!-- stay:t -->\n\nNext.\n`,
+    `Prose.\n${table}\n<!-- stay:t -->\nNext.\n`, // the marker is below the table, not above Next
+    `# Heading\nProse,\ntwo lines.\n${table}\n# After\n`,
+    `Prose.\n\n${table}\n<!-- stay:t -->\n`, // a blank line keeps the table its own block
+    `<!-- stay:o -->\n${table}\n`, // so does a marker line, which is no paragraph
+    `# Heading\n${table}\n<!-- stay:t -->\n`, // and a heading
+    `> Quote.\n${table}\n<!-- stay:t -->\n`, // lazy: the quote holds the table's lines
+    `- item\n${table}\n<!-- stay:t -->\n`,
+    `---\ntitle: t\n...\nProse.\n${table}\n<!-- stay:t -->\n`, // straddles the frontmatter
+  ]) {
+    for (const doc of [lf, lf.replace(/\n/g, "\r\n")]) {
+      const plain = extractBlocks(proc.parse(doc), doc).map(blockShape);
+      const gfm = extractBlocks(withGfm.parse(doc), doc).map(blockShape);
+      assert.deepEqual(gfm, plain, JSON.stringify(doc));
+    }
+  }
+});
+
+test("gfm: a joined block names both of its nodes, the paragraph first", () => {
+  const doc = "Prose.\n| h |\n|---|\n| c |\n<!-- stay:t -->\n\nNext.\n<!-- stay:n -->\n";
+  const tree = withGfm.parse(doc);
+  const [prose, table, , next] = tree.children;
+  const [joined, single] = attach(tree, doc);
+  assert.equal(joined.blockNode, prose, "a node of the caller's own tree, not a copy");
+  assert.deepEqual(joined.blockNodes, [prose, table]);
+  assert.equal(single.blockNode, next);
+  assert.deepEqual(single.blockNodes, [next]);
+
+  const orphan = "<!-- stay:o -->\n";
+  assert.deepEqual(attach(withGfm.parse(orphan), orphan)[0].blockNodes, []);
+});
+
+test("gfm: the join holds under MDX", () => {
+  const doc = "Prose. {/* stay:p */}\n| h |\n|---|\n| c |\n\n{/* stay:t */}\n";
+  const opts = { mdx: true };
+  const plain = extractBlocks(unified().use(remarkParse).use(remarkMdx).parse(doc), doc, opts);
+  const gfm = extractBlocks(unified().use(remarkParse).use(remarkGfm).use(remarkMdx).parse(doc), doc, opts);
+  assert.deepEqual(gfm.map(blockShape), plain.map(blockShape));
+  assert.deepEqual(gfm.map(blockShape)[0].ids, ["p", "t"]);
+});
+
+test("gfm: the diff reads a joined block to the table's end", () => {
+  // §16's in-place adoption test looks the marker up in the block that holds its
+  // line, which here is a table row under prose. (That test refuses a row led by `|`.)
+  const before = "---\ntitle: v\n...\n2. item\nh | i\n--|--\nc | d <!-- stay:A -->\n";
+  const after = before.replace("stay:A ", "stay:A subhash=sha256:aa ");
+  const codes = (p) =>
+    diffTrees({ tree: p.parse(before), source: before }, { tree: p.parse(after), source: after }).map(
+      (f) => [f.level, f.code, f.id]
+    );
+  assert.deepEqual(codes(proc), [["warn", "ADOPTED_ID", "A"]]);
+  assert.deepEqual(codes(withGfm), codes(proc));
+});
+
+test("gfm: a line touching a table from below can still split the block", () => {
+  // The documented limits, here and in the two tests below. Pinned so that a change is
+  // a decision: only a parse without the plugin settles them.
+  const table = "| h |\n|---|\n| c |\n";
+  for (const [doc, nodes] of [
+    [`${table}---\n<!-- stay:t -->\n`, ["table", "thematicBreak"]],
+    [`${table}    indented\n<!-- stay:t -->\n`, ["table", "code"]],
+    [`${table}2. two\n<!-- stay:t -->\n`, ["table", "list"]],
+    [`${table}<b>\n<!-- stay:t -->\n`, ["table", "html"]],
+    ["> | h |\n> |---|\n> | c |\nlazy\n<!-- stay:t -->\n", ["blockquote", "paragraph"]],
+  ]) {
+    const plain = extractBlocks(proc.parse(doc), doc).map(blockShape);
+    assert.deepEqual(plain.map((b) => b.ids), [["t"]], `without: ${JSON.stringify(doc)}`);
+    const split = extractBlocks(withGfm.parse(doc), doc);
+    assert.deepEqual(split.map((b) => b.node.type), nodes, `with: ${JSON.stringify(doc)}`);
+    assert.deepEqual(split.map(blockShape).map((b) => b.ids), [[], ["t"]], "binds to the last node");
+  }
+});
+
+test("gfm: a setext underline in a table and a footnote definition hold two blocks as one", () => {
+  for (const doc of ["| h |\n|---|\n===\n| c |\n", "[^1]: A note.\n\n    More.\n"]) {
+    assert.equal(extractBlocks(proc.parse(doc), doc).length, 2, `without: ${JSON.stringify(doc)}`);
+    assert.equal(extractBlocks(withGfm.parse(doc), doc).length, 1, `with: ${JSON.stringify(doc)}`);
+  }
+});
+
+test("gfm: inline syntax cut by a cell or row edge changes which comments are markers", () => {
+  // Marker recognition, not segmentation: GFM splits rows and cells before it reads
+  // inline syntax, so this holds for a table on its own as well.
+  const head = "| h | i |\n|---|---|\n";
+  const ids = (p, doc) => extractBlocks(p.parse(doc), doc).map((b) => b.markers.map((m) => m.id));
+  for (const [tail, plain, gfm] of [
+    ["| `a | <!-- stay:x -->` |\n", ["t"], ["x", "t"]],
+    ["| `a |\n| <!-- stay:x -->` |\n", ["t"], ["x", "t"]],
+    ['| <!-- stay:x quote="a|b" --> |\n', ["x", "t"], ["t"]],
+    ['| <!-- stay:x quote="a\nb" --> |\n', ["x", "t"], ["t"]],
+  ]) {
+    for (const prose of ["", "Prose.\n"]) {
+      const doc = `${prose}${head}${tail}<!-- stay:t -->\n`;
+      assert.deepEqual(ids(proc, doc), [plain], `without: ${JSON.stringify(doc)}`);
+      assert.deepEqual(ids(withGfm, doc), [gfm], `with: ${JSON.stringify(doc)}`);
+    }
+  }
+  const link = "See www.example.com/`<!-- stay:x -->`\n<!-- stay:t -->\n";
+  assert.deepEqual([ids(proc, link), ids(withGfm, link)], [[["t"]], [["x", "t"]]]);
 });

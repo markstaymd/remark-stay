@@ -1,4 +1,4 @@
-// M1/M2 parity harness: feed the shared conformance corpus (the §5.2-AGREEING
+// Parity harness: feed the shared conformance corpus (the §5.2-AGREEING
 // subset) through the tree adapter and assert it produces the same blocks,
 // findings, hashes, diffs, and resolutions as the string core. Any vector where
 // the tree segmenter legitimately differs from blank-line segmentation (loose
@@ -394,13 +394,13 @@ test("routed category counts", () => {
   }
   assert.deepEqual(counts, {
     parse: { routed: 100, skipped: 37 },
-    lint: { routed: 25, skipped: 1 },
-    diff: { routed: 76, skipped: 1 },
+    lint: { routed: 27, skipped: 1 },
+    diff: { routed: 77, skipped: 1 },
     anchors: { routed: 4, skipped: 0 },
     resolve: { routed: 57, skipped: 0 },
   });
   const routed = Object.values(counts).reduce((n, c) => n + c.routed, 0);
-  assert.equal(routed, 262, "unique core records routed through the tree adapter");
+  assert.equal(routed, 265, "unique core records routed through the tree adapter");
 });
 
 // --- what this harness DECLINES, stated rather than left to silence ---------

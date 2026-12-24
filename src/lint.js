@@ -13,7 +13,7 @@ import {
   sortFindings,
   bodyHash,
 } from "markstay";
-import { extractBlocks, clampedStartLine } from "./attach.js";
+import { extractBlocks, clampedStartLine, BYTE_ORDER_MARK } from "./attach.js";
 import { frontmatterSpan } from "./frontmatter.js";
 
 /**
@@ -55,18 +55,22 @@ export function diffTrees(before, after, opts = {}) {
  * block this adapter selects, as it does for the string core's chunks. Line
  * numbers survive the core's CRLF normalization and frontmatter blanking. A
  * node straddling the frontmatter's closing fence starts where `extractBlocks`
- * clamps it, after the metadata.
+ * clamps it, after the metadata, and the block holding a leading byte-order mark
+ * starts on the mark's line.
  */
 function nodeChunks(blocks, source) {
   const fm = frontmatterSpan(source);
+  const marked = source.startsWith(BYTE_ORDER_MARK);
   return (text) => {
     const lines = text.split("\n");
     return blocks
       .filter((b) => b.index >= 0 && b.node)
       .map((b) => {
-        const { start, end } = b.node.position;
-        const first =
-          fm && start.offset < fm.endOffset ? clampedStartLine(source, fm, b.node) : start.line;
+        const { start } = b.node.position;
+        const { end } = b.nodes[b.nodes.length - 1].position;
+        let first = start.line;
+        if (marked && b.index === 0) first = 1;
+        else if (fm && start.offset < fm.endOffset) first = clampedStartLine(source, fm, b.node);
         return [first, lines.slice(first - 1, end.line).join("\n")];
       });
   };

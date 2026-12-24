@@ -109,6 +109,58 @@ Two consequences worth knowing:
   string core there, as it does for any node the parser groups differently. Pinned
   by a test rather than left to be discovered.
 
+## A leading byte-order mark
+
+remark drops a U+FEFF at the very start of a document and counts offsets from after
+it, so the adapter slices from there too. The mark stays part of the first block's
+text and hash, as in the string core: `\uFEFFProse.` and `Prose.` hash differently. A
+mark ahead of `---` makes the span ordinary content, and a U+FEFF anywhere else is
+ordinary text.
+
+- **Pass `source` with the mark if the file has one.** The tree may come from text
+  whose mark a decoder has already removed; its offsets are the same. With the mark
+  missing from `source`, the first block hashes without it. In the plugin, `source` is
+  `file.value`, with bytes (a `Buffer` or any `Uint8Array`) decoded as UTF-8 and the
+  mark kept.
+- **A tree whose offsets count the mark is not supported.** remark never makes one; code
+  that shifts positions by one to work around the mark has to stop doing so.
+- **The core reads line 1 with the mark in it, so it misses a fence that opens there**,
+  and a marker inside that fence is live to the core and content to the tree.
+
+## GFM tables, with `remark-gfm` in the pipeline
+
+CommonMark has no tables, so prose with a table on the very next line is one
+paragraph, and one block. `remark-gfm` parses it as a `paragraph` and a `table`.
+SPEC.md §5.6 says a table node does not change which block is selected, so the
+adapter joins the two again: a marker under the table identifies the prose and the
+table together, and outside the limits below the hash is the one a parse without the
+plugin gives. A table with a blank line above it is its own block either way.
+
+- **A joined block has two nodes.** `node` (and `blockNode` from `attach`, and
+  `blockType` in `file.data.stay`) is the paragraph, where the block starts. `nodes`
+  (`blockNodes`) lists both, so code that changes the whole block should read that.
+  `serializeHash(blockNode)` covers the paragraph alone.
+- **A line touching the table from below can still split the block.** CommonMark
+  keeps such a line in the same block; `remark-gfm` ends the table there and makes the
+  line a node of its own. A `---`, an indented line, a list starting at `2.`,
+  a lone inline HTML tag, or an unquoted line under a quoted table all do it, and a
+  marker below then binds to that last node alone. A blank line after the table avoids
+  it.
+- **A line of `=` inside a table goes the other way.** CommonMark ends a heading there
+  and `remark-gfm` reads a table row, so two blocks come out as one.
+- **Which comments are markers follows the plugin's inline parsing.** A `|` or a row's
+  end cuts whatever inline syntax runs across it, in any table, joined or not. In
+  `` | `a | <!-- stay:x -->` | `` the comment is code to CommonMark and a live marker
+  with `remark-gfm`; in `| <!-- stay:x quote="a|b" --> |` it is a marker to CommonMark
+  and plain text with the plugin. Outside tables, an autolink literal that runs into a
+  code span's opening backtick exposes a comment in the span the same way.
+- **Footnote definitions are not mapped back.** CommonMark has none: `[^1]: A note.` is
+  a paragraph and an indented second paragraph under it is indented code, where
+  `remark-gfm` makes them one node.
+
+To get the §5.2 blocks in every one of these cases, pass the named exports a tree
+parsed without `remark-gfm`. `tree-vectors.test.js` pins the join and each limit.
+
 ## Layout
 
 ```
@@ -125,7 +177,7 @@ test/
   parity.test.js        the shared corpus (conformance/) through the tree,
                         asserting tree == string core on the §5.2-agreeing subset
   tree-vectors.test.js  the §5.2-only tier (conformance/tree/) + the two
-                        intended divergences
+                        intended divergences + the GFM table join and its limits
   plugin.test.js        plugin behaviour (annotate / lint / baseline / fail / mdx)
   transform-safety.test.js  intra-pipeline §11: a dropped stay is caught and
                             fatal under `fail`; a survivor still resolves
@@ -200,6 +252,9 @@ node --test          # or: npm test
 > Pass no path argument: `node --test` auto-discovers `test/*.test.js` (a bare
 > directory arg is not expanded on Node 22).
 
+`remark-gfm` is a **devDependency**: the tree tier runs every vector with and
+without it. The published package does not depend on it.
+
 `remark-frontmatter` is a **devDependency**, used by two tests: one proves the
 frontmatter span is recognized identically with and without the plugin, the other
 pins the documented corner where the plugin's more permissive rule keeps a span §5
@@ -231,12 +286,12 @@ the four full runners:
 | category | records | skipped | why it routes here |
 |----------|--------:|--------:|--------------------|
 | parse    | 100 | 37 | blocks, and the same records again for source-slice hash parity |
-| lint     | 25 |  1 | findings, in order |
-| diff     | 76 |  1 | §11 regeneration diff |
+| lint     | 27 |  1 | findings, in order |
+| diff     | 77 |  1 | §11 regeneration diff |
 | anchors  |  4 |  0 | §9 selector STORAGE, which no resolution can see |
 | resolve  | 57 |  0 | the §9.1 ladder |
 
-262 unique core records. `anchors` earns its place for the reason the string
+265 unique core records. `anchors` earns its place for the reason the string
 runners give it one: a producer that stored whole neighbour blocks, or that
 anchored a `subhash` marker, resolves identically to a conforming one on every
 resolve vector, because both sides window and filter at match time. Only the
@@ -257,7 +312,8 @@ segmenters skip it and therefore do agree on it.
 
 The **§5.2-only tier** (`conformance/tree/`) is consumed only here (the string
 runners would fail it by design). It pins both segmenters and their relationship
-on the cases where the tree adds value:
+on the cases where the tree adds value, and the tree side is checked twice, with and
+without `remark-gfm` loaded:
 
 | vector | relation | what it pins |
 |--------|----------|--------------|
@@ -271,6 +327,8 @@ on the cases where the tree adds value:
 | frontmatter-marker-after-fence-is-an-orphan | agrees | a pre-existing frontmatter marker fails loudly, not silently |
 | leading-thematic-break-not-frontmatter | agrees | a blank line in the payload means it was never frontmatter |
 | setext-heading-under-leading-break | diverges | not frontmatter either; they then split for the ordinary §5-vs-§5.2 reason |
+| byte-order-mark-keeps-every-stay | agrees | a leading U+FEFF is text of the first block, and every stay is still read |
+| table-glued-to-a-paragraph-is-one-block | agrees | prose with a table on the next line is one block, with or without `remark-gfm` (§5.6) |
 
 The intended divergence from the string core (source-slice vs serialize hash) also
 has a dedicated assertion in `tree-vectors.test.js`, which pins the fenced case as

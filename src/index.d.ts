@@ -18,7 +18,11 @@ export interface TreeOptions {
   mdx?: boolean;
 }
 
-/** A source snapshot: a parsed tree paired with the exact Markdown it came from. */
+/**
+ * A source snapshot: a parsed tree paired with the exact Markdown it came from. The
+ * tree's offsets are read as counting from after a leading byte-order mark in
+ * `source`, as remark's do.
+ */
 export interface TreeSnapshot {
   tree: Root;
   source: string;
@@ -27,10 +31,16 @@ export interface TreeSnapshot {
 /**
  * A content block segmented from an mdast tree (SPEC.md §5.2). Same shape as the
  * string core's `Block`, plus the originating top-level node (null for an orphan
- * marker chunk).
+ * marker chunk, and for a leading byte-order mark that is a block on its own).
  */
 export interface TreeBlock extends Block {
   node: RootContent | null;
+  /**
+   * Every top-level node the block covers, in order; `node` is the first. Two for a
+   * paragraph with a GFM table on the next line (SPEC.md §5.6), empty when `node`
+   * is null.
+   */
+  nodes: RootContent[];
 }
 
 /** One attached marker in the public attachment view (`attach`). */
@@ -38,8 +48,10 @@ export interface AttachedStay {
   id: string | null;
   hash: string | null;
   malformed: boolean;
-  /** The top-level node the marker binds to, or null when orphaned. */
+  /** The first top-level node of the bound block, or null when orphaned. */
   blockNode: RootContent | null;
+  /** Every top-level node the bound block covers (`TreeBlock.nodes`). */
+  blockNodes: RootContent[];
   /** 1-based line of the marker. */
   markerLine: number;
   orphan: boolean;
@@ -52,7 +64,7 @@ export interface StayInfo {
   /** True when this id's stored hash no longer matches its current body. */
   drift: boolean;
   line: number;
-  /** mdast node type of the bound block, or null. */
+  /** mdast node type of the bound block's first node, or null. */
   blockType: string | null;
 }
 

@@ -137,6 +137,32 @@
         { "content": "---\nTitle\n---", "index": 0, "ids": [], "line": 1, "orphan": false },
         { "content": "Body.", "index": 1, "ids": [], "line": 5, "orphan": false }
       ]
+    },
+    {
+      "name": "table-glued-to-a-paragraph-is-one-block-agrees",
+      "doc": "Crates by fruit.\n| fruit | crates |\n|---|---|\n| apples | 3 |\n<!-- stay:t -->\n",
+      "relation": "agrees",
+      "note": "SPEC.md §5.6: a GFM table node does not change which §5 block is selected, and an extension AST maps the table back to the block the chosen §5 profile gives. CommonMark has no tables, so the prose line and the table under it are one paragraph node and one blank-line run, and the marker binds to both. A parser with GFM tables on (Comrak's `table`, `remark-gfm`) splits them into a paragraph and a table; a tool that segments on that split binds the marker to the table alone and leaves the prose line unstamped.",
+      "treeBlocks": [
+        { "content": "Crates by fruit.\n| fruit | crates |\n|---|---|\n| apples | 3 |", "index": 0, "ids": ["t"], "line": 1, "orphan": false }
+      ],
+      "stringBlocks": [
+        { "content": "Crates by fruit.\n| fruit | crates |\n|---|---|\n| apples | 3 |", "index": 0, "ids": ["t"], "line": 1, "orphan": false }
+      ]
+    },
+    {
+      "name": "byte-order-mark-keeps-every-stay-agrees",
+      "doc": "\ufeffProse one.\n\n<!-- stay:s1 -->\n\nProse two.\n\n<!-- stay:s2 -->\n",
+      "relation": "agrees",
+      "note": "A leading U+FEFF is text of the first block in both segmenters. micromark drops it before parsing and counts offsets from after it, so a tree adapter that slices the original source with those offsets is one character early throughout: it cuts each block's last character and recognizes no marker, with no finding to say so.",
+      "treeBlocks": [
+        { "content": "\ufeffProse one.", "index": 0, "ids": ["s1"], "line": 1, "orphan": false },
+        { "content": "Prose two.", "index": 1, "ids": ["s2"], "line": 5, "orphan": false }
+      ],
+      "stringBlocks": [
+        { "content": "\ufeffProse one.", "index": 0, "ids": ["s1"], "line": 1, "orphan": false },
+        { "content": "Prose two.", "index": 1, "ids": ["s2"], "line": 5, "orphan": false }
+      ]
     }
   ]
 }

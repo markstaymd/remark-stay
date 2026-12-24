@@ -1,4 +1,4 @@
-// M6: intra-pipeline §11 transform-safety demo.
+// Intra-pipeline §11 transform-safety demo.
 //
 // The differentiator the *tree* adapter has over the string core: inside a
 // unified pipeline a later transform can mutate or drop a node that carries a
@@ -60,7 +60,7 @@ function snapshot() {
     for (const s of attach(tree, source)) {
       if (!s.orphan) serByDom.set(s.id, serializeHash(s.blockNode));
     }
-    file.data.m6 = {
+    file.data.safety = {
       beforeSource: source,
       beforeTree: structuredClone(tree), // freeze the parse-time tree (offsets stay valid)
       anchors: anchorsFromTree(tree, source), // bank source-slice hashes now
@@ -88,7 +88,7 @@ function villain() {
 // to a fresh tree (valid offsets again), and run §11 diff + §9.1 resolve.
 function detect() {
   return (tree, file) => {
-    const snap = file.data.m6;
+    const snap = file.data.safety;
     const afterSource = toMarkdown(tree); // serialize the mutated tree (no offsets used)
     const afterTree = parser.parse(afterSource); // fresh parse -> valid positions
 
@@ -129,7 +129,7 @@ function collectHtml(node, acc = []) {
 }
 
 // The kind of turnkey guard a consumer could promote to public API (kept here as
-// a demo illustration; M6 is demo+test only, see PLAN_REMARK_STAY.md follow-ups).
+// a demo illustration: when a drop should stop a build is the consumer's call).
 class DroppedStayError extends Error {}
 function assertNoDrops(diff) {
   const dropped = diff.filter((f) => f.code === "DROPPED_ID").map((f) => f.id);
@@ -145,23 +145,23 @@ const proc = unified().use(remarkParse).use(remarkStay, { mode: "annotate" }).us
 const tree = proc.parse(BEFORE);
 await proc.run(tree, file);
 
-const m6 = file.data.m6;
-const dropped = new Set(m6.diff.filter((f) => f.code === "DROPPED_ID").map((f) => f.id));
-const driftSet = new Set(m6.drift);
+const safety = file.data.safety;
+const dropped = new Set(safety.diff.filter((f) => f.code === "DROPPED_ID").map((f) => f.id));
+const driftSet = new Set(safety.drift);
 
-console.log("# markstay M6 , intra-pipeline transform-safety\n");
+console.log("# markstay: intra-pipeline transform-safety\n");
 console.log("Baseline stays (snapshotted at parse time):");
-console.log("  " + m6.anchors.map((a) => a.id).join(", ") + "\n");
+console.log("  " + safety.anchors.map((a) => a.id).join(", ") + "\n");
 console.log("Villain transform: dropped `fox`, moved `closing` to the top, edited `second` in place.\n");
 
 console.log("§11 regeneration diff (baseline vs the re-parsed pipeline output):");
-if (m6.diff.length === 0) console.log("  (none)");
-for (const f of m6.diff) console.log(`  [${f.level}] ${f.code}${f.id ? " " + f.id : ""}`);
+if (safety.diff.length === 0) console.log("  (none)");
+for (const f of safety.diff) console.log(`  [${f.level}] ${f.code}${f.id ? " " + f.id : ""}`);
 console.log("");
 
 console.log("§9.1 resolve ladder (banked anchors -> post-transform document):");
-for (const a of m6.anchors) {
-  const r = m6.resolutions[a.id];
+for (const a of safety.anchors) {
+  const r = safety.resolutions[a.id];
   const tags = [];
   if (dropped.has(a.id)) tags.push("DROPPED");
   if (driftSet.has(a.id)) tags.push("drift");
@@ -171,11 +171,11 @@ for (const a of m6.anchors) {
   );
 }
 console.log("");
-console.log("serializeHash in-place drift (no re-parse): " + (m6.drift.length ? m6.drift.join(", ") : "(none)"));
+console.log("serializeHash in-place drift (no re-parse): " + (safety.drift.length ? safety.drift.join(", ") : "(none)"));
 console.log("");
 
 try {
-  assertNoDrops(m6.diff);
+  assertNoDrops(safety.diff);
   console.log("✓ no stays dropped , pipeline is identity-safe.");
 } catch (err) {
   console.error(`✗ GUARD TRIPPED: ${err.message}`);

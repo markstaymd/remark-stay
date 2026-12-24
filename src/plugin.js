@@ -6,6 +6,10 @@
 
 import { lintTree, diffTrees, anchorsFromTree, resolveTree, sortFindings } from "./lint.js";
 
+// Keeps a leading byte-order mark, which a default TextDecoder drops, and with it
+// VFile's own toString().
+const utf8 = new TextDecoder("utf-8", { ignoreBOM: true });
+
 // vfile severity: fatal=true -> error, false -> warning, null -> info/message.
 function emitMessage(file, f, fail) {
   const place = f.line ? { line: f.line, column: 1 } : undefined;
@@ -69,7 +73,8 @@ export default function remarkStay(options = {}) {
   const proc = this; // unified processor, for parsing a baseline source string
 
   return function transformer(tree, file) {
-    const source = String(file.value ?? "");
+    // A vfile holds a string or bytes, and a plain Uint8Array's String() is its numbers.
+    const source = ArrayBuffer.isView(file.value) ? utf8.decode(file.value) : String(file.value ?? "");
     const { blocks, findings: docFindings } = lintTree(tree, source, { mdx });
     let findings = [...docFindings];
 
