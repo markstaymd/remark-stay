@@ -112,14 +112,27 @@ test("mdx off: an MDX marker is invisible (plain text, no node)", async () => {
 test("a document that opens with a byte-order mark keeps its stays, as text or as bytes", async () => {
   const md = "\uFEFFOne. <!-- stay:a -->\n\nTwo.\n<!-- stay:b -->\n";
   // A vfile decodes bytes for the parser without the mark; `file.value` still has it.
-  // With two marks, the decoder drops one and the parser the other.
-  for (const [text, bytes] of [[md], [md, true], ["\uFEFF" + md], ["\uFEFF" + md, true]]) {
+  for (const [text, bytes] of [[md], [md, true], ["\uFEFF" + md]]) {
     const file = await runStay(bytes ? Buffer.from(text) : text, { baseline: text });
     assert.deepEqual(file.data.stay.stays.map((s) => s.id), ["a", "b"]);
     assert.deepEqual(file.data.stay.findings, []);
     assert.deepEqual(
       Object.values(file.data.stay.resolutions).map((r) => [r.method, r.target]),
       [["marker", 0], ["marker", 1]]
+    );
+  }
+});
+
+test("bytes that open with two byte-order marks are refused, not read as another document", async () => {
+  // The decoder drops one mark and the parser the other, so the tree has a fence on
+  // line 1 that the document, whose second mark is text, does not.
+  const md = "\uFEFF\uFEFF```\nText.\n<!-- stay:x -->\n";
+  assert.deepEqual((await runStay(md)).data.stay.stays.map((s) => s.id), ["x"]);
+  for (const [form, value] of Object.entries(byteForms(Buffer.from(md)))) {
+    await assert.rejects(
+      runStay(value),
+      (e) => e instanceof TypeError && /two byte-order marks/.test(e.message),
+      form
     );
   }
 });
@@ -137,19 +150,18 @@ function byteForms(buffer) {
 
 test("bytes read as the same document as text, whichever byte type holds them", async () => {
   const report = (file) => ({ stay: file.data.stay, messages: file.messages.map(String) });
-  for (const marks of ["", "\uFEFF", "\uFEFF\uFEFF"]) {
-    // The stored hashes cover the leading marks and the multi-byte text, so losing
-    // either one is drift.
-    const one = `${marks}Caf\u00E9 \u65E5\u672C \u{1F600}.`;
+  for (const mark of ["", "\uFEFF"]) {
+    // The stored hash covers the multi-byte text, so losing any of it is drift.
+    const one = "Caf\u00E9 \u65E5\u672C \u{1F600}.";
     const md =
-      `${one} <!-- stay:a hash=sha256:${bodyHash(one)} -->\n\n` +
+      `${mark}${one} <!-- stay:a hash=sha256:${bodyHash(one)} -->\n\n` +
       "Two.\n<!-- stay:b hash=sha256:dead -->\n";
     const text = await runStay(md, { baseline: md });
     assert.deepEqual(text.data.stay.stays.map((s) => [s.id, s.drift]), [["a", false], ["b", true]]);
     assert.deepEqual(codes(text), ["HASH_DRIFT"]);
     for (const [form, value] of Object.entries(byteForms(Buffer.from(md)))) {
       const file = await runStay(value, { baseline: md });
-      assert.deepEqual(report(file), report(text), `${form}, ${marks.length} mark(s)`);
+      assert.deepEqual(report(file), report(text), `${form}, ${mark.length} mark(s)`);
     }
   }
 });

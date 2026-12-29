@@ -64,7 +64,8 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
 /**
  * True when `doc` is outside §5's stated agreement subset because it holds a
  * thematic break touching content. A recognized leading frontmatter span is cut
- * first: both segmenters skip it, so its own fences are not a disagreement.
+ * first: both segmenters skip it, so its own fences are not a disagreement. So is a
+ * leading byte-order mark, which is not part of the document (§5.7).
  *
  * Deliberately over-broad in one direction: a paragraph followed by a setext
  * underline (`Body.` / `---`) actually AGREES, since blank-line segmentation joins
@@ -74,7 +75,8 @@ const FENCE = /^ {0,3}(`{3,}|~{3,})/;
  * corpus vector has that shape today; if one is added, expect it to be skipped here
  * and check by hand rather than loosening the predicate.
  */
-function thematicBreakTouchesContent(doc) {
+function thematicBreakTouchesContent(raw) {
+  const doc = raw.replace(/^\uFEFF/, "");
   const fm = frontmatterSpan(doc);
   const lines = (fm ? doc.slice(fm.endOffset) : doc).split(/\r\n|\r|\n/);
   let fence = null; // the open fence's marker run, or null outside a fence
@@ -393,14 +395,14 @@ test("routed category counts", () => {
     counts[category] = { routed: loaded.length, skipped };
   }
   assert.deepEqual(counts, {
-    parse: { routed: 100, skipped: 37 },
-    lint: { routed: 27, skipped: 1 },
-    diff: { routed: 77, skipped: 1 },
+    parse: { routed: 109, skipped: 38 },
+    lint: { routed: 28, skipped: 1 },
+    diff: { routed: 80, skipped: 1 },
     anchors: { routed: 4, skipped: 0 },
-    resolve: { routed: 57, skipped: 0 },
+    resolve: { routed: 59, skipped: 0 },
   });
   const routed = Object.values(counts).reduce((n, c) => n + c.routed, 0);
-  assert.equal(routed, 265, "unique core records routed through the tree adapter");
+  assert.equal(routed, 280, "unique core records routed through the tree adapter");
 });
 
 // --- what this harness DECLINES, stated rather than left to silence ---------
@@ -456,6 +458,70 @@ test("every routed category was actually read by a verifier", () => {
     [],
     "a category a verifier read that the routing table does not declare",
   );
+});
+
+// --- a leading byte-order mark (SPEC.md §5.7, v1.13) ------------------------
+//
+// The rule's own claim, over every document in the corpus that does not open with
+// U+FEFF, the tree tier and the profiles this adapter declines included: one mark in
+// front changes nothing. A document is parsed as given, mark and all, as a pipeline
+// would.
+test("a byte-order mark in front of a corpus document changes no block, line, hash or finding", () => {
+  const MARK = "\uFEFF";
+  const docs = new Set();
+  for (const tier of ["spec", "gen", "rows", "tree"]) {
+    for (const name of readdirSync(join(CORPUS, tier))) {
+      if (!name.endsWith(".json")) continue;
+      for (const v of JSON.parse(readFileSync(join(CORPUS, tier, name), "utf8")).vectors) {
+        for (const holder of [v, ...(v.entries ?? [])]) {
+          for (const field of ["doc", "text", "input", "before", "after", "document"]) {
+            const doc = holder[field];
+            if (typeof doc === "string" && !doc.startsWith(MARK)) docs.add(doc);
+          }
+        }
+      }
+    }
+  }
+  const view = (doc, mdx) => {
+    const snap = { tree: (mdx ? procMdx : procPlain).parse(doc), source: doc };
+    const { blocks, findings } = lintTree(snap.tree, doc, { mdx });
+    const shaped = blocks.map(({ content, line, index, markers, nodes }) => ({
+      content, line, index, markers, nodes: nodes.map((n) => n.type), hash: bodyHash(content),
+    }));
+    return { snap, shaped, findings, anchors: anchorsFromTree(snap.tree, doc, { mdx }) };
+  };
+  let viaMdx = 0;
+  let checked = 0;
+  for (const doc of docs) {
+    for (const mdx of [false, true]) {
+      if (mdx && !MDX_RE.test(doc)) continue;
+      let plain;
+      try {
+        plain = view(doc, mdx);
+      } catch (error) {
+        if (!mdx || !error.ruleId) throw error;
+        assert.throws(() => view(MARK + doc, mdx), { ruleId: error.ruleId });
+        continue; // not MDX: remark-mdx refuses it with and without the mark
+      }
+      viaMdx += mdx;
+      checked += 1;
+      const marked = view(MARK + doc, mdx);
+      const why = JSON.stringify(doc);
+      assert.deepEqual(marked.shaped, plain.shaped, why);
+      assert.deepEqual(marked.findings, plain.findings, why);
+      assert.deepEqual(marked.anchors, plain.anchors, why);
+      const same = diffTrees(plain.snap, plain.snap, { mdx });
+      assert.deepEqual(diffTrees(plain.snap, marked.snap, { mdx }), same, why);
+      assert.deepEqual(diffTrees(marked.snap, plain.snap, { mdx }), same, why);
+      const { tree, source } = marked.snap;
+      assert.deepEqual(
+        resolveTree(plain.anchors, tree, source, { mdx }),
+        resolveTree(plain.anchors, plain.snap.tree, doc, { mdx }),
+        why
+      );
+    }
+  }
+  assert.ok(checked > 450 && viaMdx > 10, `${checked} documents, ${viaMdx} of them as MDX`);
 });
 
 // --- attach view sanity ----------------------------------------------------

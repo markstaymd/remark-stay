@@ -1,5 +1,5 @@
 // Type declarations for remark-stay, the mdast/remark adapter for markstay
-// (SPEC.md v1.12, §5.2 tree attachment). Hand-written to match the runtime shapes
+// (SPEC.md v1.13, §5.2 tree attachment). Hand-written to match the runtime shapes
 // in this directory; the block/finding/anchor/resolution shapes are re-used from
 // the string core's published types (import type ... from "markstay").
 
@@ -21,7 +21,7 @@ export interface TreeOptions {
 /**
  * A source snapshot: a parsed tree paired with the exact Markdown it came from. The
  * tree's offsets are read as counting from after a leading byte-order mark in
- * `source`, as remark's do.
+ * `source`, as remark's do. The mark is not part of the document (SPEC.md §5.7).
  */
 export interface TreeSnapshot {
   tree: Root;
@@ -31,14 +31,15 @@ export interface TreeSnapshot {
 /**
  * A content block segmented from an mdast tree (SPEC.md §5.2). Same shape as the
  * string core's `Block`, plus the originating top-level node (null for an orphan
- * marker chunk, and for a leading byte-order mark that is a block on its own).
+ * marker chunk).
  */
 export interface TreeBlock extends Block {
   node: RootContent | null;
   /**
    * Every top-level node the block covers, in order; `node` is the first. Two for a
-   * paragraph with a GFM table on the next line (SPEC.md §5.6), empty when `node`
-   * is null.
+   * paragraph with a GFM table on the next line (SPEC.md §5.6), each definition of a
+   * run of link reference definitions and the marker nodes between them (§5.2), empty
+   * when `node` is null.
    */
   nodes: RootContent[];
 }
@@ -106,7 +107,10 @@ export interface ResolveTreeOptions extends TreeOptions {
 /**
  * Segment an mdast tree into content blocks with attached markers (SPEC.md §5.2).
  * `source` is the exact Markdown the tree was parsed from; its offsets drive
- * source-slice body hashing (§8). Throws if a top-level node lacks `position`.
+ * source-slice body hashing (§8). Throws if a top-level node lacks `position`, and a
+ * `TypeError` if `source` opens with two byte-order marks and the tree was parsed
+ * without either, as it is from bytes (§5.7): every function here that takes a tree
+ * does, and so does the plugin.
  */
 export function extractBlocks(tree: Root, source: string, opts?: TreeOptions): TreeBlock[];
 

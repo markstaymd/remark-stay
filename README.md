@@ -3,7 +3,7 @@
 [![npm](https://img.shields.io/npm/v/remark-stay)](https://www.npmjs.com/package/remark-stay)
 [![bundle size](https://img.shields.io/bundlephobia/minzip/remark-stay)](https://bundlephobia.com/package/remark-stay)
 [![tests](https://img.shields.io/github/actions/workflow/status/markstaymd/remark-stay/test.yml?label=tests)](https://github.com/markstaymd/remark-stay/actions/workflows/test.yml)
-[![spec](https://img.shields.io/badge/spec-v1.12-blue)](https://markstay.org)
+[![spec](https://img.shields.io/badge/spec-v1.13-blue)](https://markstay.org)
 ![License](https://img.shields.io/npm/l/remark-stay)
 
 The **integration surface** for [markstay](https://markstay.org) in the
@@ -14,7 +14,7 @@ cases live (MDX, Astro, Next, Docusaurus, AI doc-editing), where the unit of wor
 is an mdast tree, not raw text.
 
 It is the **third gated implementation** of the [markstay spec](https://markstay.org)
-(v1.12), after the Python reference and the zero-dependency JS core. It does not
+(v1.13), after the Python reference and the zero-dependency JS core. It does not
 fork the algorithms: every hash, ratio, lint code, and resolution verdict comes
 from the core's pure functions (the `markstay` package); this package adds only
 the mdast glue.
@@ -48,10 +48,12 @@ needed to detect markers in MDX expression nodes). Requires Node >= 22.
 
 ## Three structural wins from working on the tree
 
-- **mdast is SPEC §5.2 for free.** A `list`, `code` fence, or `blockquote` is one
+- **mdast is SPEC §5.2 almost for free.** A `list`, `code` fence, or `blockquote` is one
   node regardless of internal blank lines, so the whole-block attachment the
   string core's blank-line segmenter splits (loose lists, blank-line fences) is
-  just "the marker binds the preceding block node." No separate segmenter.
+  just "the marker binds the preceding block node." No separate segmenter. Two shapes
+  need their nodes joined, a run of definitions and a table directly under prose, and each
+  has a section below.
 - **A marker-shaped comment inside a fence is correctly ignored.** It is part of
   the `code` node's literal value, not a separate `html` node, so the tree never
   mistakes it for a marker. SPEC.md §3.3 (v1.5) makes that the rule for every
@@ -111,21 +113,52 @@ Two consequences worth knowing:
 
 ## A leading byte-order mark
 
-remark drops a U+FEFF at the very start of a document and counts offsets from after
-it, so the adapter slices from there too. The mark stays part of the first block's
-text and hash, as in the string core: `\uFEFFProse.` and `Prose.` hash differently. A
-mark ahead of `---` makes the span ordinary content, and a U+FEFF anywhere else is
-ordinary text.
+One U+FEFF at the very start of a document is not part of it (SPEC.md §5.7, v1.13), so
+a document and the same document behind a mark have the same blocks, lines, hashes and
+findings. remark drops that mark too and counts offsets from after it. A second mark,
+and a U+FEFF anywhere else, is ordinary text.
 
-- **Pass `source` with the mark if the file has one.** The tree may come from text
-  whose mark a decoder has already removed; its offsets are the same. With the mark
-  missing from `source`, the first block hashes without it. In the plugin, `source` is
-  `file.value`, with bytes (a `Buffer` or any `Uint8Array`) decoded as UTF-8 and the
-  mark kept.
-- **A tree whose offsets count the mark is not supported.** remark never makes one; code
-  that shifts positions by one to work around the mark has to stop doing so.
-- **The core reads line 1 with the mark in it, so it misses a fence that opens there**,
-  and a marker inside that fence is live to the core and content to the tree.
+- **Pass `source` with or without the mark.** The tree may come from either as well;
+  its offsets are the same. A tree whose offsets count the mark is not supported: remark
+  never makes one, and code that shifts positions by one to work around the mark has to
+  stop doing so.
+- **Bytes that open with two marks are refused** with a `TypeError`, in the plugin and in
+  every function that takes a tree. A `VFile` holding bytes drops one mark when it decodes
+  them and remark drops the other, so the tree is parsed from a document with neither
+  mark, where line 1 can open a fence or a heading that is not there. Parse a
+  string that still has both. In the plugin, `source` is `file.value`, with bytes (a
+  `Buffer` or any `Uint8Array`) decoded as UTF-8 and the marks kept.
+- **Migration:** a stay on a first block that was hashed with the mark in it drifts once,
+  and a restamp clears it. Lint first: where the mark was all of that block's text, or
+  stood in front of frontmatter, the block is gone and its stay usually becomes an
+  orphan.
+
+## Link reference definitions
+
+CommonMark reads `[label]: /url` as a definition and renders nothing for it, but it is
+content, and a run of them is one block (SPEC.md §5.2, v1.13). mdast has a `definition`
+node for each, so the adapter joins top-level definitions that follow each other with
+nothing between them but lines of marker text. A marker under or inside the run
+identifies all of it. So does one directly above it, as for any block here, where the
+Python reference's tree mode reports that marker as an orphan. A blank line, any other
+comment or a paragraph ends the run, and a definition inside a list or a blockquote
+belongs to that node.
+
+- **`node` is the first definition and `nodes` lists the whole run**, the marker nodes
+  inside it included, as `nodes` does for a table under prose.
+- **A setext heading directly under a run is a block of its own**, and its line and hash
+  start after the definitions. The parser gives that heading node a position that starts at
+  the first of them, so code that slices the source by `node.position` gets them too.
+- **Appending a definition under a run's marker widens what the stay names**, and is
+  reported as `HASH_DRIFT`.
+- **A marker-shaped title is text.** In `[a]: /u "<!-- stay:x -->"` the string core's line
+  scan reads a live marker and this adapter reads a title.
+- **remark decides what is a definition**, so a marker indented four spaces under one, or
+  an MDX-form marker there without `mdx`, opens a paragraph that takes the next definition
+  with it, where another CommonMark parser may read on.
+- **Migration:** a stay that named one definition names its whole run, and drifts once if
+  that changes its text. So does a stay on a setext heading directly under definitions,
+  which no longer covers them.
 
 ## GFM tables, with `remark-gfm` in the pipeline
 
@@ -177,7 +210,8 @@ test/
   parity.test.js        the shared corpus (conformance/) through the tree,
                         asserting tree == string core on the §5.2-agreeing subset
   tree-vectors.test.js  the §5.2-only tier (conformance/tree/) + the two
-                        intended divergences + the GFM table join and its limits
+                        intended divergences + the byte-order mark, definition
+                        runs, and the GFM table join and its limits
   plugin.test.js        plugin behaviour (annotate / lint / baseline / fail / mdx)
   transform-safety.test.js  intra-pipeline §11: a dropped stay is caught and
                             fatal under `fail`; a survivor still resolves
@@ -230,10 +264,11 @@ Two ways to get a block's body from the tree:
   is **byte-identical to the string core's digest** on the §5.2-agreeing subset ,
   the cross-implementation §8 parity guarantee. SPEC.md §3.3 (v1.5) made the two
   agree on a fence and §3.5 (v1.12) on a closed inline span, so marker-shaped text
-  in either is left in the body by both. The exception left is a span §3.5's scan
+  in either is left in the body by both. One exception is a span §3.5's scan
   stops short of or leaves live (a `|` in it, `{=html}` after it, a `<` or open `[`
   before it): the tree reads code there and the string core a marker. Both
-  behaviours are pinned in `conformance/`. Used for annotate/lint.
+  behaviours are pinned in `conformance/`. A marker in a link title is another: text
+  here, a marker to the string core. Used for annotate/lint.
 - **Serialize (`serializeHash`, drift-only):** after a transform mutates the tree
   (positions stale), re-serialize the node and hash that. remark's serializer
   normalizes syntax (setext -> ATX headings, fence info, bullet style), so this is
@@ -285,13 +320,13 @@ the four full runners:
 
 | category | records | skipped | why it routes here |
 |----------|--------:|--------:|--------------------|
-| parse    | 100 | 37 | blocks, and the same records again for source-slice hash parity |
-| lint     | 27 |  1 | findings, in order |
-| diff     | 77 |  1 | §11 regeneration diff |
+| parse    | 109 | 38 | blocks, and the same records again for source-slice hash parity |
+| lint     | 28 |  1 | findings, in order |
+| diff     | 80 |  1 | §11 regeneration diff |
 | anchors  |  4 |  0 | §9 selector STORAGE, which no resolution can see |
-| resolve  | 57 |  0 | the §9.1 ladder |
+| resolve  | 59 |  0 | the §9.1 ladder |
 
-265 unique core records. `anchors` earns its place for the reason the string
+280 unique core records. `anchors` earns its place for the reason the string
 runners give it one: a producer that stored whole neighbour blocks, or that
 anchored a `subhash` marker, resolves identically to a conforming one on every
 resolve vector, because both sides window and filter at match time. Only the
@@ -310,10 +345,11 @@ implementations, so the skip is by predicate, not by a list of names that would 
 stale. A recognized frontmatter span is cut before the predicate runs, since both
 segmenters skip it and therefore do agree on it.
 
-The **§5.2-only tier** (`conformance/tree/`) is consumed only here (the string
-runners would fail it by design). It pins both segmenters and their relationship
-on the cases where the tree adds value, and the tree side is checked twice, with and
-without `remark-gfm` loaded:
+The **§5.2-only tier** (`conformance/tree/`) is run by every tool with a §5.2
+segmenter: this adapter and the Python reference's tree mode, which reach the same
+blocks from two different parsers. The runners of the core corpus would fail it by
+design. It pins both segmenters and their relationship on the cases where the tree adds
+value, and here the tree side is checked twice, with and without `remark-gfm` loaded:
 
 | vector | relation | what it pins |
 |--------|----------|--------------|
@@ -327,8 +363,23 @@ without `remark-gfm` loaded:
 | frontmatter-marker-after-fence-is-an-orphan | agrees | a pre-existing frontmatter marker fails loudly, not silently |
 | leading-thematic-break-not-frontmatter | agrees | a blank line in the payload means it was never frontmatter |
 | setext-heading-under-leading-break | diverges | not frontmatter either; they then split for the ordinary §5-vs-§5.2 reason |
-| byte-order-mark-keeps-every-stay | agrees | a leading U+FEFF is text of the first block, and every stay is still read |
+| byte-order-mark-keeps-every-stay | agrees | a leading U+FEFF is in no block, and every stay is still read (§5.7) |
 | table-glued-to-a-paragraph-is-one-block | agrees | prose with a table on the next line is one block, with or without `remark-gfm` (§5.6) |
+| definition-single-is-a-block | agrees | a link reference definition is content, and takes the marker under it |
+| definition-run-of-two-is-one-block | agrees | definitions on consecutive lines are one block |
+| definition-run-continues-across-a-marker | agrees | a marker between two binds to the whole run |
+| definition-run-continues-across-a-two-line-marker | agrees | so does one with a line ending in a quoted value |
+| definition-run-ends-at-a-blank-line-inside-a-marker | diverges | a blank line ends the run even there |
+| definition-run-ends-at-a-comment-that-is-not-a-marker | diverges | such a comment is a block of its own |
+| definition-glued-to-a-paragraph-below | diverges | two blocks; the baseline reads one |
+| definition-glued-above-a-setext-heading | diverges | the heading's block starts under the definition |
+| definition-glued-under-a-heading | diverges | the definition takes the marker, not the heading |
+| definition-runs-with-a-blank-line-between-are-two | agrees | each run has its own stay |
+| definition-inside-a-quote-belongs-to-the-quote | diverges | it is no part of the run above it |
+| definition-inside-a-list-belongs-to-the-list | diverges | the list stays one block |
+| definition-with-a-repeated-label-is-in-the-run | agrees | it defines nothing and is still a definition |
+| definition-with-a-title-on-the-next-line | agrees | a definition runs to the end of its title |
+| definition-line-with-a-marker-on-it-is-a-paragraph | diverges | a marker on the definition's own line destroys it |
 
 The intended divergence from the string core (source-slice vs serialize hash) also
 has a dedicated assertion in `tree-vectors.test.js`, which pins the fenced case as

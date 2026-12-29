@@ -46,7 +46,9 @@ function lineRecords(source) {
 }
 
 /**
- * The leading frontmatter span of `source`, or null when there is none.
+ * The leading frontmatter span of `source`, or null when there is none. `source` is
+ * the document after a leading byte-order mark (§5.7): none is set aside here, so a
+ * U+FEFF ahead of the `---` is text and there is no span.
  *
  * Returns `{ endOffset, endLine }`: `endOffset` is the offset of the first
  * character *after* the closing fence's line ending (so a node ending at or before

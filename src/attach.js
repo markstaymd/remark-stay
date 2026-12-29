@@ -9,7 +9,9 @@
 // construct regardless of internal blank lines. A marker-shaped comment *inside*
 // a fence is part of the `code` node's literal `value`, not a separate `html`
 // node, so it is correctly NOT treated as a marker (the intended §5.2 divergence
-// from the raw-scan string core).
+// from the raw-scan string core). Two shapes are the exception, where a parser's nodes
+// are not §5.2's blocks: a run of link reference definitions (`definitionRun`) and a
+// GFM table directly under prose (`tableBelow`).
 
 import { visit } from "unist-util-visit";
 // asciiTrim is the core's single ASCII-whitespace trim (SPEC.md §5/§8); importing
@@ -30,28 +32,39 @@ const toLF = (s) => s.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
 // node ends. A gap of >= 2 lines means at least one blank line between them.
 const BLANK_GAP = 2;
 
-export const BYTE_ORDER_MARK = "\uFEFF";
+const BYTE_ORDER_MARK = "\uFEFF";
 
 /**
- * The opening of `source` that `tree` has no offsets for: a leading byte-order mark,
- * or "". micromark drops one before it parses and counts every offset from after it,
- * so the tree's offsets index `source.slice(droppedMark(tree, source).length)`. That
- * holds as well when the caller parsed text whose mark was already gone (a decoder
- * that strips it) and passes the original here, and when neither has one. Line
- * numbers are the same either way.
+ * The document `tree` was parsed from: `source` after one leading byte-order mark,
+ * which is not part of it (SPEC.md §5.7, v1.13). micromark drops one before it parses
+ * and counts every offset from after it, so the tree's offsets index what this
+ * returns. That holds as well when the caller parsed text whose mark was already gone
+ * (a decoder that strips it) and passes the original here, and when neither has one.
+ * Line numbers are the same either way.
  *
- * A source opening with two marks loses both when a decoder strips one and micromark
- * the other. The root ends where the parsed text does, which tells the two cases apart.
+ * A second mark is text. Parsing bytes that open with two loses both, one to the
+ * decoder and one to micromark, so line 1 can open a fence, a heading or frontmatter
+ * the document does not have, and no offset repairs that. The root ends where the
+ * parsed text does, which is how such a tree is told apart, and it is refused.
  */
-function droppedMark(tree, source) {
-  if (!source.startsWith(BYTE_ORDER_MARK)) return "";
-  const two = BYTE_ORDER_MARK.repeat(2);
-  const both = source.startsWith(two) && tree.position?.end.offset === source.length - 2;
-  return both ? two : BYTE_ORDER_MARK;
+export function documentText(tree, source) {
+  if (!source.startsWith(BYTE_ORDER_MARK)) return source;
+  const text = source.slice(1);
+  if (text.startsWith(BYTE_ORDER_MARK) && tree.position?.end.offset === text.length - 1) {
+    throw new TypeError(
+      "remark-stay: the source opens with two byte-order marks and the tree was parsed " +
+        "without either, so it is the tree of a different document (SPEC.md §5.7). A " +
+        "decoder drops one and the parser another: parse a string that still has both, " +
+        "not bytes"
+    );
+  }
+  return text;
 }
 
 // ASCII whitespace incl. newlines, the core's `asciiTrim` set (SPEC.md §5/§8).
 const ASCII_WS = /[ \t\n\r\f\v]/;
+// A §5 blank line.
+const isBlankLine = (line) => /^[ \t\f\v]*$/.test(line);
 
 /** Slice [start, end) of source with the given absolute spans cut out. */
 function sliceCut(source, start, end, spans) {
@@ -108,19 +121,30 @@ function inlineMarkerEntries(node, mdx) {
 }
 
 /**
- * The line a clamped node's surviving content actually starts on: the frontmatter
- * ends at `fm.endOffset`, but the content after it need not begin on the very next
- * line. A fenced code block opened inside the payload swallows the closing fence and
- * runs past a blank line (fences do not end at blank lines), so the first surviving
- * character can be lines later. The string core reports the first NON-BLANK line, so
- * count the line endings skipped getting there.
+ * Where top-level node `children[i]` starts, as `{ offset, line }` like a position's own
+ * `start`, once text that is not the node's is cut off its front. Two things can put it
+ * there, and in both the content need not begin on the very next line, so the lines
+ * skipped getting to it are counted, as the string core reports the first NON-BLANK one:
+ *
+ *  - the frontmatter span `fm`, whose closing fence a node can straddle. A fenced code
+ *    block opened inside the payload swallows that fence and runs past a blank line;
+ *  - the node above. micromark parses link reference definitions out of the paragraph
+ *    they open, and when a setext underline then turns the rest into a heading, it gives
+ *    the heading the position the paragraph had, definitions included.
  */
-export function clampedStartLine(source, fm, node) {
-  const end = node.position.end.offset;
-  let off = fm.endOffset;
-  while (off < end && ASCII_WS.test(source[off])) off++;
-  const breaks = source.slice(fm.endOffset, off).match(/\r\n|\r|\n/g);
-  return fm.endLine + 1 + (breaks ? breaks.length : 0);
+export function nodeStart(children, i, source, fm) {
+  const { start, end } = children[i].position;
+  // Only a node above that lies inside this one, so a tree a transform reordered is
+  // left as it is.
+  const above = children[i - 1]?.position;
+  const covered = above && above.start.offset >= start.offset && above.end.offset < end.offset;
+  let cut = covered ? above.end : null;
+  if (fm && fm.endOffset > (cut ?? start).offset) cut = { offset: fm.endOffset, line: fm.endLine + 1 };
+  if (!cut) return start;
+  let offset = cut.offset;
+  while (offset < end.offset && ASCII_WS.test(source[offset])) offset++;
+  const breaks = source.slice(cut.offset, offset).match(/\r\n|\r|\n/g);
+  return { offset, line: cut.line + (breaks ? breaks.length : 0) };
 }
 
 /**
@@ -136,6 +160,52 @@ function tableBelow(node, next) {
     next.position &&
     next.position.start.line - node.position.end.line < BLANK_GAP;
   return joins ? next : null;
+}
+
+/**
+ * The definition run `children[i]` opens (SPEC.md §5.2, v1.13), as the nodes it covers:
+ * top-level definitions, each on the line after the previous one ends or separated from
+ * it only by non-blank lines of marker text, with the marker nodes between them. A run
+ * is one block. mdast has a node for each definition, where other CommonMark parsers
+ * have none, so this joins them.
+ *
+ * The lines between two definitions are read from the source, because a blank line ends
+ * the run even inside a marker's quoted value, where no node shows it.
+ */
+function definitionRun(children, i, source, mdx) {
+  let last = i;
+  for (let j = i + 1; j < children.length && children[j].position; j++) {
+    const { type, position } = children[j];
+    if (type === "definition") {
+      const end = children[last].position.end.offset;
+      if (position.start.offset < end) break; // a transform reordered them
+      const gap = source.slice(end, position.start.offset);
+      // Less the end of the one definition's line and the start of the other's.
+      const between = toLF(gap).split("\n").slice(1, -1);
+      if (between.some(isBlankLine) || asciiTrim(stripMarkers(gap)) !== "") break;
+      last = j;
+    } else if (type !== "html" && !(mdx && type === "mdxFlowExpression")) break;
+  }
+  return children.slice(i, last + 1);
+}
+
+/** `classify` for a definition run: one block, holding the text and markers of it all. */
+function classifyRun(nodes, source, mdx, from) {
+  const entries = [];
+  let content = "";
+  let cur = from.offset;
+  for (const node of nodes) {
+    if (node.type !== "definition") {
+      entries.push(...classify(node, source, mdx).entries);
+      continue;
+    }
+    // A marker-shaped title is the definition's own text and stays.
+    const { start, end } = node.position;
+    content += stripMarkers(source.slice(cur, start.offset));
+    content += source.slice(Math.max(cur, start.offset), end.offset);
+    cur = end.offset;
+  }
+  return { nodes, startLine: from.line, markerOnly: false, content: asciiTrim(toLF(content)), entries };
 }
 
 /**
@@ -156,39 +226,35 @@ function tableBelow(node, next) {
  *    inline-code descendant is left in the body.
  *
  * `table` is the node `tableBelow` found: the item then runs to the table's end and
- * carries the markers of both nodes. `lead` is source text ahead of the node that
- * belongs to its body (see extractBlocks); it never makes a marker-only node content.
+ * carries the markers of both nodes. `from` is where the node's own text starts, which
+ * is not always where its position does (`nodeStart`). A `definition` goes through
+ * `classifyRun`.
  */
-function classify(node, source, mdx, clamp = null, table = null, lead = "") {
+function classify(node, source, mdx, from = node.position.start, table = null) {
   const nodes = table ? [node, table] : [node];
-  const s0 = node.position.start.offset;
   const e = nodes[nodes.length - 1].position.end.offset;
-  // `clamp` is set only for a node that straddles the end of a leading frontmatter
-  // span (see extractBlocks): the metadata half is cut off here so the block body
-  // and its line number match what the string core produces on the blanked source.
-  const s = clamp ? Math.max(s0, clamp.offset) : s0;
-  const startLine = clamp ? clamp.line : node.position.start.line;
+  const { offset: s, line: startLine } = from;
   const raw = source.slice(s, e);
 
   if (node.type === "code" || node.type === "inlineCode") {
-    return { nodes, startLine, markerOnly: false, content: asciiTrim(toLF(lead + raw)), entries: [] };
+    return { nodes, startLine, markerOnly: false, content: asciiTrim(toLF(raw)), entries: [] };
   }
 
   if (node.type === "html") {
     const entries = markersWithOffsets(raw, s, startLine - 1);
     const body = stripMarkers(raw);
     const markerOnly = asciiTrim(body) === "" && entries.length > 0;
-    return { nodes, startLine, markerOnly, content: asciiTrim(toLF(lead + body)), entries };
+    return { nodes, startLine, markerOnly, content: asciiTrim(toLF(body)), entries };
   }
 
   if (mdx && (node.type === "mdxFlowExpression" || node.type === "mdxTextExpression")) {
     const ms = findMarkers(`{${node.value}}`, startLine - 1);
     if (ms.length) return { nodes, startLine, markerOnly: true, content: "", entries: ms.map((mk) => ({ mk, off: s })) };
-    return { nodes, startLine, markerOnly: false, content: asciiTrim(toLF(lead + raw)), entries: [] };
+    return { nodes, startLine, markerOnly: false, content: asciiTrim(toLF(raw)), entries: [] };
   }
 
   const inline = nodes.flatMap((n) => inlineMarkerEntries(n, mdx)).filter((x) => x.off >= s);
-  const content = asciiTrim(toLF(lead + sliceCut(source, s, e, inline.map((x) => x.span))));
+  const content = asciiTrim(toLF(sliceCut(source, s, e, inline.map((x) => x.span))));
   return { nodes, startLine, markerOnly: false, content, entries: inline.map((x) => ({ mk: x.mk, off: x.off })) };
 }
 
@@ -196,9 +262,9 @@ function classify(node, source, mdx, clamp = null, table = null, lead = "") {
  * Segment an mdast tree into content blocks with attached markers (SPEC.md §5.2
  * tree attachment). `source` is the original Markdown the tree was parsed from;
  * its offsets drive source-slice body extraction (§8), so pass the exact string
- * given to the parser. A leading byte-order mark may be in both, in neither, or in
- * `source` alone: offsets are read as counting from after it, as remark's do. A tree
- * whose offsets count the mark is not supported.
+ * given to the parser. A leading byte-order mark is not part of the document (§5.7) and
+ * may be in both, in neither, or in either one alone: offsets are read as counting from
+ * after it, as remark's do. A tree whose offsets count the mark is not supported.
  *
  * Returns block objects shaped like the string core's `parseDocument` output, so
  * the core's `lintBlocks` / `lintDiffBlocks` / anchor + resolve functions consume
@@ -206,17 +272,17 @@ function classify(node, source, mdx, clamp = null, table = null, lead = "") {
  *   { content, markers: [coreMarker], line, index, node, nodes }
  * where `index` is the 0-based content-block index and -1 marks an orphan marker
  * chunk. `nodes` is every top-level node the block covers, in order, and `node` the
- * first of them: two for a paragraph with a GFM table on the next line, one for any
- * other content block, none for an orphan. A leading byte-order mark is text of the
- * first block, as in the string core; when no content shares its blank-line chunk it
- * is a block of its own, whose nodes are the marker nodes there, if any.
+ * first of them: two for a paragraph with a GFM table on the next line, every
+ * definition of a run of them and the marker nodes in between, one for any other content
+ * block, none for an orphan.
  * `content` is the block body with marker spans removed and ASCII-trimmed,
  * byte-identical to the string core's `content` on the §5.2-agreeing subset.
  *
  * Throws if a top-level node lacks `position`: source-slice hashing (§8) needs
  * offsets, so a positionless (post-transform / synthetic) node cannot be hashed
  * or sliced and silently dropping it would hide real stays. Run remark-stay at
- * annotate time, right after the parser, before transforms strip positions.
+ * annotate time, right after the parser, before transforms strip positions. Throws as
+ * well for a tree that lost two byte-order marks (`documentText`).
  */
 export function extractBlocks(tree, source, opts = {}) {
   const { mdx = false } = opts;
@@ -228,24 +294,18 @@ export function extractBlocks(tree, source, opts = {}) {
   //    type is what keeps the adapter agreeing with itself with and without
   //    `remark-frontmatter` loaded (one `yaml` node vs a thematicBreak plus a setext
   //    heading), and agreeing with the string core either way.
-  //    A byte-order mark ahead of the `---` makes it ordinary content, as in the core.
-  const fm = frontmatterSpan(source);
-
-  // Every offset below indexes `text`, the source from after a leading mark.
-  const mark = droppedMark(tree, source);
-  const text = source.slice(mark.length);
+  //    Line 1 is read after a leading byte-order mark, and every offset below indexes
+  //    `text`, which has none.
+  const text = documentText(tree, source);
+  const fm = frontmatterSpan(text);
 
   // 1. Classify each top-level child, then reconstruct blank-line chunks: a
   //    maximal run of nodes with no blank line between consecutive nodes (mirrors
   //    the string core's `segmentBlankLine`, but on tree nodes so §5.2 constructs
-  //    stay whole). No node covers a leading byte-order mark, but it is not blank, so
-  //    it opens the first chunk on line 1 and `lead` holds it for the first content
-  //    node of that chunk.
-  const markChunk = mark ? { startLine: 1, items: [] } : null;
-  const chunks = mark ? [markChunk] : [];
-  let cur = markChunk;
-  let prevEnd = mark ? 1 : null;
-  let lead = mark;
+  //    stay whole).
+  const chunks = [];
+  let cur = null;
+  let prevEnd = null;
   for (let i = 0; i < tree.children.length; i++) {
     const node = tree.children[i];
     if (!node.position) {
@@ -260,28 +320,20 @@ export function extractBlocks(tree, source, opts = {}) {
     // Straddling the closing fence (`...` as the closer, with content on the next
     // line, parses as one paragraph): keep the content half, cut the metadata half.
     // Dropping the whole node here would silently destroy real content, which is
-    // the failure mode this rule is written to avoid everywhere else.
-    const clamp =
-      fm && node.position.start.offset < fm.endOffset
-        ? { offset: fm.endOffset, line: clampedStartLine(source, fm, node) }
-        : null;
-    const table = tableBelow(node, tree.children[i + 1]);
-    if (table) i++;
-    const startLine = clamp ? clamp.line : node.position.start.line;
-    if (cur && startLine - prevEnd >= BLANK_GAP) {
-      cur = null;
-      lead = "";
-    }
-    // Between the mark and the node there is only whitespace and marker-only nodes.
-    const before = lead && lead + stripMarkers(text.slice(0, node.position.start.offset));
-    const item = classify(node, text, mdx, clamp, table, before);
-    if (!item.markerOnly) lead = "";
-    if (!cur) {
-      cur = { startLine, items: [] };
+    // the failure mode this rule is written to avoid everywhere else. A setext heading
+    // directly under definitions loses them the same way: they are the block above.
+    const from = nodeStart(tree.children, i, text, fm);
+    const item =
+      node.type === "definition"
+        ? classifyRun(definitionRun(tree.children, i, text, mdx), text, mdx, from)
+        : classify(node, text, mdx, from, tableBelow(node, tree.children[i + 1]));
+    i += item.nodes.length - 1;
+    if (!cur || item.startLine - prevEnd >= BLANK_GAP) {
+      cur = { startLine: item.startLine, items: [] };
       chunks.push(cur);
     }
     cur.items.push(item);
-    prevEnd = (table ?? node).position.end.line;
+    prevEnd = item.nodes[item.nodes.length - 1].position.end.line;
   }
 
   // 2. Build blocks chunk by chunk. Within a chunk a marker binds the content
@@ -321,11 +373,7 @@ export function extractBlocks(tree, source, opts = {}) {
       prevContent = block;
     }
 
-    if (chunk === markChunk && !anyContent) {
-      const nodes = chunk.items.flatMap((item) => item.nodes);
-      prevContent = { content: mark, line: 1, index: cidx++, node: nodes[0] ?? null, nodes, m: pending };
-      blocks.push(prevContent);
-    } else if (!anyContent) {
+    if (!anyContent) {
       if (prevContent) prevContent.m.push(...pending);
       else blocks.push({ content: "", line: chunk.startLine, index: -1, node: null, nodes: [], m: [...pending] });
     }

@@ -20,6 +20,11 @@ import { bodyHash, stripMarkers } from "markstay";
  * strips it. That costs nothing here because the hash is drift-only and never the
  * conformance digest, and re-serialization has already renormalized the syntax the
  * §8 digest is taken over. See the module note.
+ *
+ * It covers `node` alone and never reads the source or a position, so where a block is
+ * several nodes (a run of definitions, prose with a GFM table under it) it covers the
+ * one passed. A setext heading directly under definitions hashes as the heading, though
+ * the parser's position for it starts at the definitions.
  */
 export function serializeHash(node, length = null) {
   return bodyHash(stripMarkers(toMarkdown(node)), length);

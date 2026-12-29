@@ -1,8 +1,9 @@
 // The §5.2 tree-only conformance tier (conformance/tree/) plus the two intended
-// divergences from the string core. This tier is consumed ONLY here: the vectors
-// deliberately differ from blank-line segmentation, so run_py.py and the impl/js
-// runner (which read spec/ + gen/) never see them. Each vector pins both
-// segmenters and their relationship, so a regression in either is caught.
+// divergences from the string core. Every tool with a §5.2 segmenter runs it: this
+// adapter and the Python reference's tree mode. The vectors deliberately differ from
+// blank-line segmentation, so the runners of the core corpus (spec/ + gen/) never see
+// them. Each vector pins both segmenters and their relationship, so a regression in
+// either is caught.
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -197,6 +198,18 @@ test("frontmatter: a fence opened in the payload straddles past a blank line", (
   assert.equal(tree[0].line, 7);
 });
 
+test("frontmatter: blank lines after the closing fence are counted once, for block and marker", () => {
+  const lines = (blocks) => blocks.map((b) => [b.content, b.line, b.markers.map((m) => m.line)]);
+  for (const doc of [
+    "---\nkey: v\n```\ncode\n---\n\n\n# H\n",
+    "---\nkey: v\n<!--\n...\n\n\n<!-- stay:x -->\n",
+    "---\nkey: v\n<!--\n...\n\n\nText. <!-- stay:x -->\n",
+  ]) {
+    const blocks = extractBlocks(proc.parse(doc), doc);
+    assert.deepEqual(lines(blocks), lines(lintDocument(doc).blocks), JSON.stringify(doc));
+  }
+});
+
 test("frontmatter: a straddling node keeps the half after the closing fence", () => {
   // Regression guard for the clamp: dropping the whole node would silently destroy
   // `Body.`, which is the failure mode the §5 rule is written to avoid.
@@ -207,24 +220,23 @@ test("frontmatter: a straddling node keeps the half after the closing fence", ()
   assert.equal(blocks[0].line, 4);
 });
 
-// --- A leading byte-order mark ------------------------------------------------
+// --- A leading byte-order mark (SPEC.md §5.7, v1.13) --------------------------
 //
-// micromark drops the mark and counts offsets from after it. The string core keeps it
-// as text of the first block, and is the oracle here.
+// It is not part of the document. micromark drops one and counts offsets from after it,
+// and the string core sets one aside, so the core is the oracle here.
 
 const BOM = "\uFEFF";
 const treeShape = (doc, parsed = doc) => extractBlocks(proc.parse(parsed), doc).map(blockShape);
 const coreShape = (doc) => lintDocument(doc).blocks.map(blockShape);
 
-test("byte-order mark: a stamped first block verifies, and its hash covers the mark", () => {
+test("byte-order mark: a stamped document verifies, and no hash covers the mark", () => {
   const doc = BOM + "Prose one.\n\nProse two.\n";
   const stamped = stamp(doc).text;
   assert.ok(stamped.startsWith(BOM));
   const { blocks, findings } = lintTree(proc.parse(stamped), stamped);
   assert.deepEqual(findings, []);
   assert.equal(blocks.flatMap((b) => b.markers).length, 2);
-  assert.ok(bodyHash(blocks[0].content).startsWith(blocks[0].markers[0].hash));
-  assert.notEqual(bodyHash(blocks[0].content), bodyHash("Prose one."));
+  assert.equal(blocks[0].markers[0].hash, bodyHash("Prose one.", 12));
 
   const anchors = anchorsFromTree(proc.parse(stamped), stamped);
   const verdicts = Object.values(resolveTree(anchors, proc.parse(doc), doc));
@@ -239,44 +251,25 @@ test("byte-order mark: the blocks match the string core", () => {
     "<div>x</div>\n<!-- stay:d -->\n",
     "   Indented. <!-- stay:a -->\n",
     "    code\n\nText.\n",
-    // The mark is not blank, so it joins what is on the next line.
     "\n# H\n\nText.\n",
-    "<!-- stay:a -->\nText.\n",
-    "<!-- stay:a -->\n<!-- stay:b -->\n  Text.\n",
-    // Alone in its chunk, it is a block, and a marker there is not an orphan.
+    "[a]: /u\n[b]: /v\n<!-- stay:d -->\n",
+    "```\n<!-- stay:q -->\n```\n<!-- stay:f -->\n",
+    "---\ntitle: t\n---\n<!-- stay:x -->\n\nBody.\n",
+    "---\r\ntitle: t\r\n...\r\nBody. <!-- stay:x -->\r\n",
+    // Nothing but the mark is no block, and a marker with no content is an orphan.
     "",
     "\n\nText.\n",
+    "<!-- stay:a -->\nText.\n",
     "<!-- stay:a -->\n\nText.\n",
     "\n\n<!-- stay:a -->\n\nText.\n",
-    // Only one mark is dropped by the parser.
+    // Only one mark is set aside, and what the second hides stays hidden.
     BOM + "Text. <!-- stay:a -->\n",
+    BOM + "```\nText.\n<!-- stay:a -->\n",
   ]) {
     const doc = BOM + body;
     assert.deepEqual(treeShape(doc), coreShape(doc), JSON.stringify(doc));
+    if (!body.startsWith(BOM)) assert.deepEqual(treeShape(doc), treeShape(body), JSON.stringify(doc));
   }
-});
-
-test("byte-order mark: frontmatter behind one is content", () => {
-  const doc = BOM + "---\ntitle: t\n---\n<!-- stay:x -->\n\nBody.\n";
-  const row = (b) => [b.content, b.line, b.ids];
-  // The tree splits the break from the heading, as it does for any setext heading
-  // under a break; the string core reads one block. Neither reads metadata.
-  assert.deepEqual(treeShape(doc).map(row), [
-    [BOM + "---", 1, []],
-    ["title: t\n---", 2, ["x"]],
-    ["Body.", 6, []],
-  ]);
-  assert.deepEqual(coreShape(doc).map(row), [
-    [BOM + "---\ntitle: t\n---", 1, ["x"]],
-    ["Body.", 6, []],
-  ]);
-});
-
-test("byte-order mark: a marker in a fence on line 1 stays content", () => {
-  const doc = BOM + "```\n<!-- stay:q -->\n```\n<!-- stay:f -->\n";
-  assert.deepEqual(treeShape(doc).map((b) => [b.content, b.ids]), [
-    [BOM + "```\n<!-- stay:q -->\n```", ["f"]],
-  ]);
 });
 
 test("byte-order mark: a U+FEFF that is not at the start is ordinary text", () => {
@@ -296,24 +289,249 @@ test("byte-order mark: the tree may come from text without it", () => {
   const expected = coreShape(bare);
   assert.deepEqual(treeShape(bare), expected, "no mark anywhere");
   assert.deepEqual(treeShape(bare, marked), expected, "parsed with, sliced without");
-  assert.deepEqual(treeShape(marked, bare), treeShape(marked), "parsed without, sliced with");
-  assert.deepEqual(treeShape(marked), coreShape(marked));
-
-  // Two marks: the parser drops one, or a decoder has dropped one before it.
-  const twice = BOM + marked;
-  assert.deepEqual(treeShape(twice), coreShape(twice));
-  assert.deepEqual(treeShape(twice, marked), coreShape(twice));
+  assert.deepEqual(treeShape(marked, bare), expected, "parsed without, sliced with");
+  assert.deepEqual(treeShape(marked), expected);
+  assert.deepEqual(treeShape(BOM + marked), coreShape(BOM + marked), "two marks, as a string");
 });
 
-test("byte-order mark: the diff reads the first block from the mark's line", () => {
+test("byte-order mark: a tree that lost two marks is refused", () => {
+  // A decoder drops one and the parser another. The tree then has a fence on line 1,
+  // and `x` in it, where the document has a paragraph and `x` is its stay.
+  const doc = `${BOM}${BOM}\`\`\`\nText.\n<!-- stay:x -->\n`;
+  const decoded = doc.slice(1);
+  assert.deepEqual(treeShape(doc).map((b) => b.ids), [["x"]]);
+  const snap = { tree: proc.parse(decoded), source: doc };
+  assert.equal(snap.tree.children[0].type, "code");
+  for (const read of [
+    () => extractBlocks(snap.tree, doc),
+    () => attach(snap.tree, doc),
+    () => lintTree(snap.tree, doc),
+    () => anchorsFromTree(snap.tree, doc),
+    () => resolveTree([], snap.tree, doc),
+    () => diffTrees(snap, { tree: proc.parse(doc), source: doc }),
+    () => diffTrees({ tree: proc.parse(doc), source: doc }, snap),
+  ]) {
+    assert.throws(read, (e) => e instanceof TypeError && /two byte-order marks/.test(e.message));
+  }
+  // The marks alone, and marks that open text of any shape, are told apart the same way.
+  for (const tail of ["", "\n", "Text.", "Text.\r\n\r\n", "\t- a\0\n"]) {
+    const twice = BOM + BOM + tail;
+    assert.throws(() => treeShape(twice, BOM + tail), TypeError, JSON.stringify(tail));
+    assert.deepEqual(treeShape(twice), coreShape(twice), JSON.stringify(tail));
+  }
+});
+
+test("byte-order mark: the diff reads the first block as the string core does", () => {
   const snap = (source) => ({ tree: proc.parse(source), source });
   const row = (f) => [f.level, f.code, f.id];
-  for (const lead of ["", "\n", "Intro.\n\n"]) {
-    const before = `${BOM}${lead}- a <!-- stay:A -->\n`;
-    const after = before.replace("stay:A ", "stay:A subhash=sha256:aa ");
-    const got = diffTrees(snap(before), snap(after)).map(row);
-    assert.deepEqual(got, lintDiff(before, after).map(row), JSON.stringify(before));
-    assert.equal(got[0][1], lead === "Intro.\n\n" ? "ADOPTED_ID" : "DROPPED_ID");
+  for (const list of [
+    "- a <!-- stay:A -->\n",
+    "\n- a <!-- stay:A -->\n",
+    "Intro.\n\n- a <!-- stay:A -->\n",
+    // The list is the content half of a node that straddles the frontmatter.
+    "---\nk: v\n...\n2. a <!-- stay:A -->\n",
+  ]) {
+    for (const [b, a] of [["", ""], [BOM, BOM], [BOM, ""], ["", BOM]]) {
+      const before = b + list;
+      const after = a + list.replace("stay:A ", "stay:A subhash=sha256:aa ");
+      const got = diffTrees(snap(before), snap(after)).map(row);
+      assert.deepEqual(got, [["warn", "ADOPTED_ID", "A"]], JSON.stringify([before, after]));
+      assert.deepEqual(got, lintDiff(before, after).map(row));
+    }
+  }
+});
+
+// --- Link reference definitions (SPEC.md §5.2, v1.13) -------------------------
+//
+// A run of them is one block. The tree tier pins the shapes every parser reads alike;
+// these are the ones only this adapter or only this parser has.
+
+const withMdx = unified().use(remarkParse).use(remarkMdx);
+const rows = (blocks) => blocks.map((b) => [b.content, b.line, b.markers.map((m) => m.id)]);
+const defRows = (doc, p = proc, opts = {}) => rows(extractBlocks(p.parse(doc), doc, opts));
+
+test("definitions: a run names every node it covers, the marker nodes inside it included", () => {
+  const doc = "[a]: /u\n<!-- stay:in -->\n[b]: /v\n<!-- stay:after -->\n\nProse.\n";
+  const tree = proc.parse(doc);
+  const [a, inside, b, after, prose] = tree.children;
+  assert.deepEqual([a, inside, b, after, prose].map((n) => n.type), [
+    "definition", "html", "definition", "html", "paragraph",
+  ]);
+  const [run, rest] = extractBlocks(tree, doc);
+  assert.equal(run.node, a, "a node of the caller's own tree, not a copy");
+  assert.deepEqual(run.nodes, [a, inside, b]);
+  assert.deepEqual(rest.nodes, [prose]);
+  assert.deepEqual(attach(tree, doc).map((s) => [s.id, s.blockNode, s.markerLine]), [
+    ["in", a, 2],
+    ["after", a, 4],
+  ]);
+});
+
+test("definitions: line endings, indentation and marker layout do not end a run", () => {
+  for (const lf of [
+    "[a]: /u\n[b]: /v\n<!-- stay:d -->\n",
+    "[a]: /u  \n   [b]: /v\n<!-- stay:d -->\n",
+    "[a]: /u\n  <!-- stay:d -->  \n[b]: /v\n",
+    "[a]: /u\n<!-- stay:d --><!-- stay:e -->\n<!-- stay:f -->\n[b]: /v\n",
+    "<!-- stay:d -->\n[a]: /u\n[b]: /v\n",
+    "---\nk: v\n---\n[a]: /u\n[b]: /v\n<!-- stay:d -->\n",
+  ]) {
+    for (const doc of [lf, lf.replace(/\n/g, "\r\n"), lf.replace(/\n/g, "\r")]) {
+      assert.deepEqual(treeShape(doc), coreShape(doc), JSON.stringify(doc));
+      assert.equal(treeShape(doc).length, 1, JSON.stringify(doc));
+    }
+  }
+});
+
+test("definitions: a line that is not all marker text ends the run", () => {
+  for (const line of ["<!-- stay:d --> x", "<!-- stay:d=1 -->", "<!-- note --><!-- stay:d -->", "<b>"]) {
+    const doc = `[a]: /u\n${line}\n\n[b]: /v\n`;
+    assert.equal(treeShape(doc).filter((b) => b.content.startsWith("[")).length, 2, line);
+    const glued = `[a]: /u\n${line}\n[b]: /v\n`;
+    assert.equal(treeShape(glued)[0].content, "[a]: /u", line);
+  }
+  // Two marker lines with a blank one between them, and one marker holding one.
+  for (const between of ["<!-- stay:d -->\n\n<!-- stay:e -->", '<!-- stay:d n="1\n \n2" -->']) {
+    assert.equal(treeShape(`[a]: /u\n${between}\n[b]: /v\n`).length, 2, between);
+  }
+});
+
+test("definitions: a marker inside a title is text of the definition", () => {
+  // The string core's line scan reads the same titles as live markers.
+  const one = '[a]: /u "<!-- stay:x -->"\n<!-- stay:t -->\n';
+  assert.deepEqual(defRows(one), [['[a]: /u "<!-- stay:x -->"', 1, ["t"]]]);
+  assert.deepEqual(rows(lintDocument(one).blocks), [['[a]: /u ""', 1, ["x", "t"]]]);
+
+  const next = '[a]: /u\n"<!-- stay:x -->"\n<!-- stay:t -->\n[b]: /v\n';
+  assert.deepEqual(defRows(next), [['[a]: /u\n"<!-- stay:x -->"\n\n[b]: /v', 1, ["t"]]]);
+  assert.deepEqual(rows(lintDocument(next).blocks), [['[a]: /u\n""\n\n[b]: /v', 1, ["x", "t"]]]);
+});
+
+test("a marker inside a link title is text here and live to the line scan (SPEC.md §5.4)", () => {
+  const link = 'See [a](/u "<!-- stay:x -->").\n<!-- stay:t -->\n';
+  assert.deepEqual(defRows(link), [['See [a](/u "<!-- stay:x -->").', 1, ["t"]]]);
+  assert.deepEqual(rows(lintDocument(link).blocks), [['See [a](/u "").', 1, ["x", "t"]]]);
+});
+
+test("definitions: an MDX marker continues a run only where it is a marker", () => {
+  const doc = "[a]: /u\n{/* stay:d */}\n[b]: /v\n";
+  const on = { mdx: true };
+  assert.deepEqual(defRows(doc, withMdx, on), [["[a]: /u\n\n[b]: /v", 1, ["d"]]]);
+  assert.deepEqual(defRows(doc, withMdx, on), rows(lintDocument(doc).blocks));
+
+  // `mdx` off, with the plugin loaded: an expression this adapter was told not to read.
+  assert.deepEqual(defRows(doc, withMdx), [
+    ["[a]: /u", 1, []], ["{/* stay:d */}", 2, []], ["[b]: /v", 3, []],
+  ]);
+  // Without it, the line opens a paragraph, and a definition cannot interrupt one.
+  assert.deepEqual(defRows(doc), [["[a]: /u", 1, []], ["{/* stay:d */}\n[b]: /v", 2, []]]);
+
+  assert.equal(defRows('[a]: /u\n{/* stay:d n="1\n\n2" */}\n[b]: /v\n', withMdx, on).length, 2);
+  assert.equal(defRows("[a]: /u\n{/* note */}\n[b]: /v\n", withMdx, on).length, 3);
+});
+
+test("definitions: a marker indented four spaces under one opens a paragraph", () => {
+  // Indented code cannot follow a definition directly, because the line may still be
+  // its title. It is not, so the line and the definition below it are one paragraph.
+  const doc = "[a]: /u\n    <!-- stay:d -->\n[b]: /v\n";
+  assert.deepEqual(proc.parse(doc).children.map((n) => n.type), ["definition", "paragraph"]);
+  assert.deepEqual(defRows(doc), [["[a]: /u", 1, []], ["[b]: /v", 2, ["d"]]]);
+});
+
+test("definitions: one appended under a run's marker widens the stay, and is reported", () => {
+  const before = `[a]: /u\n<!-- stay:d hash=sha256:${bodyHash("[a]: /u", 12)} -->\n`;
+  const after = `${before}[b]: /v\n`;
+  const snap = (source) => ({ tree: proc.parse(source), source });
+  assert.deepEqual(lintTree(proc.parse(before), before).findings, []);
+  assert.deepEqual(defRows(after), [["[a]: /u\n\n[b]: /v", 1, ["d"]]]);
+  const codes = (findings) => findings.map((f) => [f.level, f.code, f.id]);
+  assert.deepEqual(codes(diffTrees(snap(before), snap(after))), [["warn", "HASH_DRIFT", "d"]]);
+  assert.deepEqual(codes(lintTree(proc.parse(after), after).findings), [["warn", "HASH_DRIFT", "d"]]);
+});
+
+test("definitions: a setext heading directly under a run starts after it", () => {
+  // micromark gives such a heading the position of the paragraph the definitions were
+  // read out of, so the node says line 1 for every document here.
+  const title = "[a]: /u\n'one\ntwo'";
+  for (const [run, heading, line] of [
+    ["[a]: /u", "Title\n---", 2],
+    ["[a]: /u", "Title\n===", 2],
+    ["[a]: /u", "Two\nlines.\n---", 2],
+    ["[a]: /u", "\\[b]: /v\n---", 2],
+    ["[a]: /u\n[b]: /v\n[a]: /w", "Title\n---", 4],
+    [title, "Title\n---", 4],
+    [`${title}\n[b]:\n/v`, "'unclosed\n---", 6],
+  ]) {
+    const node = proc.parse(`${run}\n${heading}\n`).children.at(-1);
+    assert.deepEqual([node.type, node.position.start.line], ["heading", 1]);
+    for (const [head, before] of [
+      ["", []],
+      ["---\nk: v\n---\n", []],
+      ["---\nk: v\n...\n\n", []],
+      ["Prose.\n\n", [["Prose.", 1, []]]],
+    ]) {
+      const down = head.split("\n").length - 1;
+      const lf = `${head}${run}\n  ${heading} \n<!-- stay:h -->\n\nEnd.\n`;
+      const last = line + down + heading.split("\n").length + 2;
+      const want = [...before, [run, 1 + down, []], [heading, line + down, ["h"]], ["End.", last, []]];
+      for (const eol of ["\n", "\r\n", "\r"]) {
+        for (const mark of ["", BOM]) {
+          const doc = mark + lf.replace(/\n/g, eol);
+          assert.deepEqual(defRows(doc), want, JSON.stringify(doc));
+          const [stay] = attach(proc.parse(doc), doc);
+          assert.deepEqual([stay.id, stay.blockNode.type, stay.blockNodes.length], ["h", "heading", 1]);
+        }
+      }
+    }
+  }
+});
+
+test("definitions: a heading under a run keeps its own stay, hash and drift", () => {
+  const hash = (body) => bodyHash(body, 12);
+  const doc = (def, title) =>
+    `${def}\n${title} <!-- stay:in hash=sha256:${hash("Title\n---")} -->\n---\n` +
+    `<!-- stay:under hash=sha256:${hash("Title\n---")} -->\n`;
+  const snap = (source) => ({ tree: proc.parse(source), source });
+  const codes = (findings) => findings.map((f) => [f.code, f.id]);
+  const one = snap(doc("[a]: /u", "Title"));
+  assert.deepEqual(lintTree(one.tree, one.source).findings, []);
+  // An edit to the definition is no edit to the heading.
+  const other = snap(doc("[a]: /elsewhere", "Title"));
+  assert.deepEqual(diffTrees(one, other), []);
+  const edited = snap(doc("[a]: /u", "Other"));
+  assert.deepEqual(codes(diffTrees(one, edited)), [["HASH_DRIFT", "in"], ["HASH_DRIFT", "under"]]);
+  // §16's adoption test reads the block from the same line: `2.` opens it here.
+  const item = "[a]: /u\n2. x <!-- stay:A -->\n---\n";
+  const child = item.replace("stay:A ", "stay:A subhash=sha256:aa ");
+  assert.deepEqual(codes(diffTrees(snap(item), snap(child))), [["ADOPTED_ID", "A"]]);
+  // The serialized hash is of the node alone, and never held the definition.
+  const [def, heading] = one.tree.children;
+  assert.equal(serializeHash(heading), bodyHash("## Title"));
+  assert.equal(serializeHash(def), bodyHash("[a]: /u"));
+});
+
+test("definitions: a tree a transform reordered is not cut by the node above", () => {
+  const doc = "One.\n\nTwo.\n\n[a]: /u\n";
+  const tree = proc.parse(doc);
+  tree.children.reverse();
+  assert.deepEqual(extractBlocks(tree, doc).map((b) => b.content), ["[a]: /u", "Two.", "One."]);
+});
+
+test("definitions: two that a transform reordered are not joined", () => {
+  for (const gap of ["\n", "\n\n"]) {
+    const doc = `[a]: /u${gap}[b]: /v\n`;
+    const tree = proc.parse(doc);
+    tree.children.reverse();
+    assert.deepEqual(extractBlocks(tree, doc).map((b) => b.content), ["[b]: /v", "[a]: /u"]);
+  }
+});
+
+test("definitions: a node without a position still throws, wherever it is in a run", () => {
+  const doc = "[a]: /u\n<!-- stay:d -->\n[b]: /v\n";
+  for (const i of [0, 1, 2]) {
+    const tree = proc.parse(doc);
+    delete tree.children[i].position;
+    assert.throws(() => extractBlocks(tree, doc), /has no position/);
   }
 });
 

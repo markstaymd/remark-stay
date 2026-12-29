@@ -13,7 +13,7 @@ import {
   sortFindings,
   bodyHash,
 } from "markstay";
-import { extractBlocks, clampedStartLine, BYTE_ORDER_MARK } from "./attach.js";
+import { extractBlocks, nodeStart, documentText } from "./attach.js";
 import { frontmatterSpan } from "./frontmatter.js";
 
 /**
@@ -43,8 +43,8 @@ export function diffTrees(before, after, opts = {}) {
   return lintDiffBlocks(beforeBlocks, afterBlocks, {
     adopted: (gone) =>
       adoptedIds(before.source, after.source, gone, {
-        segmentBefore: nodeChunks(beforeBlocks, before.source),
-        segmentAfter: nodeChunks(afterBlocks, after.source),
+        segmentBefore: nodeChunks(beforeBlocks, before),
+        segmentAfter: nodeChunks(afterBlocks, after),
       }),
   });
 }
@@ -53,24 +53,21 @@ export function diffTrees(before, after, opts = {}) {
  * The tree's content blocks as [startLine, chunkText] spans over the core's
  * normalized text, so SPEC.md §16's (v1.10) in-place adoption test reads the
  * block this adapter selects, as it does for the string core's chunks. Line
- * numbers survive the core's CRLF normalization and frontmatter blanking. A
- * node straddling the frontmatter's closing fence starts where `extractBlocks`
- * clamps it, after the metadata, and the block holding a leading byte-order mark
- * starts on the mark's line.
+ * numbers survive the core's CRLF normalization, its frontmatter blanking and the
+ * byte-order mark it sets aside (§5.7). A node starts where `extractBlocks` starts it,
+ * after any frontmatter or definitions its position covers.
  */
-function nodeChunks(blocks, source) {
-  const fm = frontmatterSpan(source);
-  const marked = source.startsWith(BYTE_ORDER_MARK);
+function nodeChunks(blocks, { tree, source }) {
+  const doc = documentText(tree, source);
+  const fm = frontmatterSpan(doc);
+  const at = new Map(tree.children.map((node, i) => [node, i]));
   return (text) => {
     const lines = text.split("\n");
     return blocks
-      .filter((b) => b.index >= 0 && b.node)
+      .filter((b) => b.index >= 0)
       .map((b) => {
-        const { start } = b.node.position;
+        const first = nodeStart(tree.children, at.get(b.node), doc, fm).line;
         const { end } = b.nodes[b.nodes.length - 1].position;
-        let first = start.line;
-        if (marked && b.index === 0) first = 1;
-        else if (fm && start.offset < fm.endOffset) first = clampedStartLine(source, fm, b.node);
         return [first, lines.slice(first - 1, end.line).join("\n")];
       });
   };
